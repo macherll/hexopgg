@@ -1,0 +1,56 @@
+"""从 OP.GG 抓取全英雄海克斯大乱斗数据，写入 lolhex/data/opgg_bundled/opgg_data.json。
+
+用法：
+    python scripts/update_opgg.py
+    python scripts/update_opgg.py --no-builds   # 只抓海克斯数据（更快）
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from lolhex.config import atomic_write_text  # noqa: E402
+from lolhex.data.opgg import BUNDLED_OPGG_DIR, OPGG_DATA_FILE, fetch_full_dataset, validate_dataset  # noqa: E402
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="从 OP.GG 同步海克斯大乱斗内置数据")
+    ap.add_argument("--out", type=Path, default=BUNDLED_OPGG_DIR / OPGG_DATA_FILE, help="输出 JSON 路径")
+    ap.add_argument("--workers", type=int, default=10, help="并发线程数")
+    ap.add_argument("--no-builds", action="store_true", help="跳过出装页抓取，只抓海克斯数据")
+    args = ap.parse_args(argv)
+
+    t0 = time.monotonic()
+    last_print = [0]
+
+    def on_progress(done: int, total: int) -> None:
+        if done == total or done - last_print[0] >= 20:
+            last_print[0] = done
+            print(f"进度：{done}/{total}", flush=True)
+
+    data = fetch_full_dataset(
+        include_builds=not args.no_builds,
+        max_workers=max(1, args.workers),
+        progress=on_progress,
+    )
+    validate_dataset(data)
+    atomic_write_text(args.out, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+    elapsed = time.monotonic() - t0
+    size_kb = args.out.stat().st_size / 1024
+    print(
+        f"完成：{data['patch']} 版本 · {len(data['heroes'])} 英雄 · "
+        f"{len(data['global_augments'])} 全局海克斯 · {len(data['hero_builds'])} 出装 "
+        f"({size_kb:.1f} KB, {elapsed:.1f}s) -> {args.out}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
