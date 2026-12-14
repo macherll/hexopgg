@@ -37,6 +37,7 @@ def main(argv=None) -> int:
     ap.add_argument("--out", type=Path, default=BUNDLED_OPGG_DIR / OPGG_DATA_FILE, help="输出 JSON 路径")
     ap.add_argument("--workers", type=int, default=10, help="并发线程数")
     ap.add_argument("--no-builds", action="store_true", help="跳过出装页抓取，只抓海克斯数据")
+    ap.add_argument("--no-extras", action="store_true", help="跳过补充数据源（aramgg 高胜率散件/组合 + hhaef 多流派攻略）")
     args = ap.parse_args(argv)
 
     t0 = time.monotonic()
@@ -45,12 +46,13 @@ def main(argv=None) -> int:
 
     def on_progress(done: int, total: int) -> None:
         with print_lock:
-            if done == total or done - last_print[0] >= 20:
+            if done == total or done - last_print[0] >= 25:
                 last_print[0] = done
                 print(f"进度：{done}/{total}", flush=True)
 
     data = fetch_full_dataset(
         include_builds=not args.no_builds,
+        include_extras=not args.no_extras,
         max_workers=max(1, args.workers),
         progress=on_progress,
     )
@@ -58,9 +60,12 @@ def main(argv=None) -> int:
     atomic_write_text(args.out, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
     elapsed = time.monotonic() - t0
     size_kb = args.out.stat().st_size / 1024
+    ex = data.get("extras") or {}
+    ex_tail = (f" · 补充装备 {len(ex.get('hero_items') or {})} 英雄 / "
+               f"组合 {len(ex.get('hero_combos') or {})} / 攻略 {len(ex.get('hero_guides') or {})}") if ex else ""
     print(
         f"完成：{data['patch']} 版本 · {len(data['heroes'])} 英雄 · "
-        f"{len(data['global_augments'])} 全局海克斯 · {len(data['hero_builds'])} 出装 "
+        f"{len(data['global_augments'])} 全局海克斯 · {len(data['hero_builds'])} 出装{ex_tail} "
         f"({size_kb:.1f} KB, {elapsed:.1f}s) -> {args.out}"
     )
     return 0

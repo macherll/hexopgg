@@ -433,3 +433,73 @@ def test_mainwindow_opgg_controls_and_rendering_offscreen(tmp_path, monkeypatch)
         win._notify_timer.stop()
         win.timer.stop()
         win.close()
+
+
+def test_extras_parsers_and_panel_rendering(tmp_path):
+    from lolhex.data import extras
+
+    cat = extras.parse_items_catalog({
+        "data": [
+            {"id": 123430, "name": "毁坏仪式", "iconUrl": "/api/media?url=https%3A%2F%2Fcdn.dtodo.cn%2Fhextech%2Fitem-icons%2F123430.png"},
+            {"id": 3008, "name": "暴食胫甲", "iconUrl": "https://cdn.dtodo.cn/hextech/item-icons/3008.png"},
+        ]
+    })
+    assert cat["123430"]["name"] == "毁坏仪式"
+    assert cat["123430"]["icon"] == "https://cdn.dtodo.cn/hextech/item-icons/123430.png"
+
+    items, combos = extras.parse_champion_detail({
+        "data": {
+            "items": [
+                {"id": 6333, "isBoots": False, "stats": {"winRate": 0.547, "pickRate": 0.171, "games": 5000}},
+                {"id": 123430, "isBoots": False, "stats": {"winRate": 0.529, "pickRate": 0.235, "games": 13000}},
+                {"id": 3008, "isBoots": True, "stats": {"winRate": 0.526, "pickRate": 0.155, "games": 9000}},
+                {"id": 9999, "isBoots": False, "stats": {"winRate": 0.99, "pickRate": 0.001, "games": 10}},
+            ],
+            "augmentTrios": [
+                {"augmentIds": [301, 305, 302], "games": 209, "stats": {"winRate": 0.6746}},
+            ],
+        }
+    })
+    assert [r["item"] for r in items] == ["6333", "123430", "3008"]
+    assert items[2]["boots"] is True
+    assert combos == [{"augments": ["301", "305", "302"], "win": 0.6746, "games": 209}]
+
+    focused = extras.select_focused_guides([
+        {"slug": "g1", "title": "塞拉斯 · AD/AP 两套玩法", "summary": "吸蓝刀+毁坏仪式+死舞", "category": "攻略", "date": "2026-11-29", "relatedChampionIds": [157], "relatedAugmentIds": [301]},
+        {"slug": "g2", "title": "全英雄大合集", "summary": "skip", "category": "攻略", "date": "2026-12-01", "relatedChampionIds": [1, 2, 3, 4], "relatedAugmentIds": []},
+        {"slug": "g3", "title": "26.24 补丁", "summary": "skip", "category": "版本更新", "date": "2026-12-02", "relatedChampionIds": [157], "relatedAugmentIds": []},
+    ])
+    assert len(focused) == 1 and focused[0]["slug"] == "g1"
+    card = extras.parse_guide_detail(focused[0], {"relatedItemIds": [3508, 123430, 6333], "relatedAugmentIds": [301]})
+    assert card["items"] == ["3508", "123430", "6333"]
+    assert card["url"].endswith("/guide/g1")
+
+    ds = _sample_opgg_dataset()
+    ds["extras"] = {
+        "source": "aramgg+hhaef",
+        "items": {
+            "123430": {"id": "123430", "name": "毁坏仪式", "icon": "https://cdn.dtodo.cn/hextech/item-icons/123430.png"},
+            "3008": {"id": "3008", "name": "暴食胫甲", "icon": "https://cdn.dtodo.cn/hextech/item-icons/3008.png"},
+            "6333": {"id": "6333", "name": "死亡之舞", "icon": "https://cdn.dtodo.cn/hextech/item-icons/6333.png"},
+            "3508": {"id": "3508", "name": "夺萃之镰", "icon": "https://cdn.dtodo.cn/hextech/item-icons/3508.png"},
+        },
+        "hero_items": {"157": items},
+        "hero_combos": {"157": combos},
+        "hero_guides": {"157": [card]},
+    }
+    store = _make_store(tmp_path, bundled_data=ds)
+    assert store.items["123430"]["name"] == "毁坏仪式"
+    p = panel.hero_panel(store, "157")
+    assert p["item_source"] == "aramgg"
+    assert [x["item"]["name"] for x in p["item_stats"]] == ["死亡之舞", "毁坏仪式"]
+    assert p["builds"]["shoes"][0]["item"]["name"] == "暴食胫甲"
+    assert len(p["augment_combos"]) == 1 and p["augment_combos"][0]["win"] == 0.6746
+    assert len(p["playstyle_guides"]) == 1 and p["playstyle_guides"][0]["title"] == "塞拉斯 · AD/AP 两套玩法"
+
+    lines_txt = "\n".join(buildview.lines(p, icons=None, show_win=True, compact=False))
+    assert "高胜率散件" in lines_txt and "毁坏仪式" in lines_txt and "暴食胫甲" in lines_txt
+    combo_txt = "\n".join(buildview.combos_lines(p, show_win=True, compact=False))
+    assert "67.5%" in combo_txt and "209局" in combo_txt
+    guide_txt = "\n".join(buildview.guides_lines(p, icons=None, compact=False))
+    assert "多流派 / 特色玩法" in guide_txt and "夺萃之镰" in guide_txt and "毁坏仪式" in guide_txt
+

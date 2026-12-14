@@ -6,7 +6,7 @@
 import os as _os
 from pathlib import Path as _Path
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 try:
     from ._build import TEST_TAG as _TEST_TAG
     __version__ += f"-{_TEST_TAG}"

@@ -397,7 +397,8 @@ class MainWindow(QMainWindow):
         self.tab_hero.setTextFormat(Qt.RichText)
         self.tab_hero.setWordWrap(True)
         self.tab_hero.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        self.tab_hero.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.tab_hero.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        self.tab_hero.setOpenExternalLinks(True)
         w1 = _page()
         l1 = QVBoxLayout(w1)
         l1.setContentsMargins(14, 12, 14, 12)
@@ -1400,6 +1401,8 @@ class MainWindow(QMainWindow):
         sk = buildview.skills_line(d, show_win)
         if sk:
             out.append(sk)
+        out.extend(buildview.guides_lines(d, self.engine.icons, size=24, compact=False))
+        out.extend(buildview.combos_lines(d, show_win, compact=False))
         opgg_augs = [a for a in d.get("augments", [])
                      if a.get("source") == "opgg" and a.get("score") is not None]
         if opgg_augs:

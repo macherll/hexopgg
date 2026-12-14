@@ -285,12 +285,13 @@ def _fetch_html(session: requests.Session, url: str, *, timeout: float = 20, ret
 def fetch_full_dataset(
     *,
     include_builds: bool = True,
+    include_extras: bool = True,
     max_workers: int = 10,
     timeout: float = 20,
     progress=None,
     cancel=None,
 ) -> dict:
-    """并发抓取 OP.GG 全部海克斯大乱斗英雄的海克斯梯队/表现分/选取率与出装。"""
+    """并发抓取 OP.GG 全部海克斯大乱斗英雄的海克斯梯队/表现分/选取率与出装，并可选附带补充数据。"""
     session = _make_session()
     modes_html = _fetch_html(session, OPGG_BASE, timeout=timeout)
     base = parse_modes_page(modes_html)
@@ -300,7 +301,9 @@ def fetch_full_dataset(
     hero_builds: dict[str, dict] = {}
     lock = threading.Lock()
 
-    total_tasks = len(heroes) * (2 if include_builds else 1)
+    opgg_tasks = len(heroes) * (2 if include_builds else 1)
+    est_extra_tasks = len(heroes) + 90 if include_extras else 0
+    total_tasks = opgg_tasks + est_extra_tasks
     done_tasks = 0
     if progress:
         progress(0, total_tasks)
@@ -311,12 +314,21 @@ def fetch_full_dataset(
             done_tasks += 1
             cur = done_tasks
         if progress:
-            progress(cur, total_tasks)
+            progress(min(cur, total_tasks), total_tasks)
+
+    tls = threading.local()
+
+    def thread_session() -> requests.Session:
+        s = getattr(tls, "session", None)
+        if s is None:
+            s = _make_session()
+            tls.session = s
+        return s
 
     def fetch_hero(hid: str, key: str) -> None:
         if cancel and cancel():
             return
-        local_session = _make_session()
+        local_session = thread_session()
         try:
             aug_html = _fetch_html(local_session, OPGG_AUGMENTS_URL.format(key=key), timeout=timeout)
             augs, meta = parse_hero_augments_page(aug_html)
@@ -355,7 +367,26 @@ def fetch_full_dataset(
     if failed:
         log.warning("OP.GG 部分英雄抓取出错（%d/%d）：%s", len(failed), len(heroes), "; ".join(failed[:5]))
 
-    return {
+    extras_data: dict | None = None
+    if include_extras and not (cancel and cancel()):
+        try:
+            from . import extras
+
+            def on_extra_progress(d: int, t: int) -> None:
+                if progress:
+                    progress(opgg_tasks + d, opgg_tasks + t)
+
+            extras_data = extras.fetch_extras(
+                list(heroes.keys()),
+                max_workers=max_workers,
+                timeout=min(timeout, 15),
+                progress=on_extra_progress,
+                cancel=cancel,
+            )
+        except Exception as e:
+            log.warning("补充数据（aramgg/hhaef）抓取跳过，仅保留 OP.GG 主数据：%s", e)
+
+    out = {
         "schema_version": SCHEMA_VERSION,
         "source": "opgg",
         "patch": base["patch"],
@@ -367,6 +398,9 @@ def fetch_full_dataset(
         "hero_augments": hero_augments,
         "hero_builds": hero_builds,
     }
+    if extras_data:
+        out["extras"] = extras_data
+    return out
 
 
 def validate_dataset(data: dict) -> dict:
@@ -468,8 +502,30 @@ class OpggStore(DataStore):
             self.opgg_data = chosen
             self.dataset_origin = origin
             self._merged_augments_cache = None
+            self._merged_items_cache = None
             self._apply_ranks()
             return bool(chosen and chosen.get("fetched_ts") != prev_ts)
+
+    @property
+    def items(self) -> dict[str, dict]:
+        base = super().items
+        extra_items = ((self.opgg_data or {}).get("extras") or {}).get("items") or {}
+        if not extra_items:
+            return base
+        key = (id(base), id(extra_items))
+        cached = getattr(self, "_merged_items_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        merged = dict(base)
+        for iid, row in extra_items.items():
+            if iid not in merged:
+                merged[iid] = {"id": iid, "name": row.get("name") or iid, "icon": row.get("icon") or ""}
+            else:
+                cur = merged[iid]
+                if not cur.get("icon") and row.get("icon"):
+                    merged[iid] = {**cur, "icon": row["icon"]}
+        self._merged_items_cache = (key, merged)
+        return merged
 
     @property
     def augments(self) -> dict[str, dict]:
@@ -612,6 +668,24 @@ class OpggStore(DataStore):
             return [], ""
         return [{"spells": list(pair)} for pair in spells if len(pair) == 2], self.label()
 
+    def hero_items(self, hero_id: str) -> tuple[list[dict], str]:
+        """返回 aramgg 单英雄高胜率散件（按胜率降序，含胜率/选取率/是否鞋子）。"""
+        extras = (self.opgg_data or {}).get("extras") or {}
+        rows = (extras.get("hero_items") or {}).get(str(hero_id)) or []
+        if not rows:
+            return [], ""
+        return list(rows), "aramgg"
+
+    def hero_combos(self, hero_id: str) -> list[dict]:
+        """返回 aramgg 单英雄高胜率三海克斯组合 TOP 5。"""
+        extras = (self.opgg_data or {}).get("extras") or {}
+        return list((extras.get("hero_combos") or {}).get(str(hero_id)) or [])
+
+    def hero_guides(self, hero_id: str) -> list[dict]:
+        """返回 hks.hhaef.com 收录的单英雄多流派/特色玩法攻略卡片。"""
+        extras = (self.opgg_data or {}).get("extras") or {}
+        return list((extras.get("hero_guides") or {}).get(str(hero_id)) or [])
+
     def label(self) -> str:
         if not self.opgg_data:
             return "暂无 OP.GG 数据"
@@ -634,7 +708,7 @@ class OpggStore(DataStore):
             return None
 
     def sync_data(self, force: bool = False, manual: bool = False) -> bool:
-        """从 OP.GG 实时抓取全英雄海克斯与出装，写入本地缓存并热切换。"""
+        """从 OP.GG（及补充多流派数据源）实时抓取全英雄海克斯与出装，写入本地缓存并热切换。"""
         if self.hold():
             return False
         if not self._sync_lock.acquire(blocking=False):
@@ -655,6 +729,7 @@ class OpggStore(DataStore):
             try:
                 data = fetch_full_dataset(
                     include_builds=True,
+                    include_extras=True,
                     progress=lambda d, t: setattr(self, "sync_progress", {"done": d, "total": t}),
                     cancel=self.hold,
                 )
@@ -688,6 +763,7 @@ class OpggStore(DataStore):
     def status(self) -> dict:
         s = super().status()
         d = self.opgg_data
+        ex = (d or {}).get("extras") or {}
         s.update(
             dataset=bool(d),
             dataset_source="opgg",
@@ -698,6 +774,8 @@ class OpggStore(DataStore):
             dataset_augments=len((d or {}).get("global_augments") or {}),
             dataset_revision=str((d or {}).get("fetched_ts") or ""),
             dataset_label=self.label(),
+            extras_heroes=len(ex.get("hero_items") or {}),
+            extras_guides=len(ex.get("hero_guides") or {}),
             bands_available=False,
             band=None,
             band_effective=None,

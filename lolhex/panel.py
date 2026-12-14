@@ -101,7 +101,7 @@ def hero_panel(store, hero_key, k: int = 300, *, allow_network: bool = True) -> 
         "shoes": [{**x, "item": item(x["item"])} for x in by_win(b.get("shoes", []))],
         "start": [{**x, "items": [item(i) for i in x["items"]]} for x in by_win(b.get("start", []))],
     }
-    summoners, sum_src, item_stats = [], "", []
+    summoners, sum_src, item_stats, item_src = [], "", [], ""
     if hasattr(store, "hero_spells"):
         spells = store.spells
         rows, sum_src = store.hero_spells(hid)
@@ -109,8 +109,52 @@ def hero_panel(store, hero_key, k: int = 300, *, allow_network: bool = True) -> 
                                        "icon": (spells.get(x) or {}).get("icon")} for x in r["spells"]]}
                      for r in sort_summoners(rows)]
         if hasattr(store, "hero_items"):
-            rows, _ = store.hero_items(hid)
-            item_stats = [{**r, "item": item(r["item"])} for r in rows[:6]]
+            rows, item_src = store.hero_items(hid)
+            boot_rows = [r for r in rows if r.get("boots")]
+            non_boot_rows = [r for r in rows if not r.get("boots")]
+            item_stats = [{**r, "item": item(r["item"])} for r in non_boot_rows[:10]]
+            if boot_rows:
+                boot_by_id = {str(r["item"]): r for r in boot_rows}
+                merged_shoes = []
+                seen_shoes = set()
+                # 优先展示高胜率鞋子（如海斗专属暴食胫甲），再补充 OP.GG 鞋子
+                for br in boot_rows[:2]:
+                    bid = str(br["item"])
+                    seen_shoes.add(bid)
+                    merged_shoes.append({**br, "item": item(bid)})
+                for srow in builds["shoes"]:
+                    sid = str((srow.get("item") or {}).get("id") or "")
+                    if sid and sid not in seen_shoes:
+                        seen_shoes.add(sid)
+                        extra_b = boot_by_id.get(sid)
+                        merged_shoes.append({**srow, **({"win": extra_b["win"], "pick": extra_b.get("pick")} if extra_b else {})})
+                builds["shoes"] = merged_shoes[:3]
+
+    augment_combos = []
+    if hasattr(store, "hero_combos"):
+        all_augs = store.augments
+        for c in store.hero_combos(hid)[:5]:
+            augment_combos.append({
+                "augments": [{"id": aid, "name": (all_augs.get(aid) or {}).get("name") or aid}
+                             for aid in c.get("augments") or []],
+                "win": c.get("win"),
+                "games": c.get("games"),
+            })
+
+    playstyle_guides = []
+    if hasattr(store, "hero_guides"):
+        all_augs = store.augments
+        for g in store.hero_guides(hid)[:3]:
+            playstyle_guides.append({
+                "title": g.get("title") or "",
+                "summary": g.get("summary") or "",
+                "date": g.get("date") or "",
+                "url": g.get("url") or "",
+                "items": [item(iid) for iid in g.get("items") or []],
+                "augments": [{"id": aid, "name": (all_augs.get(aid) or {}).get("name") or aid}
+                             for aid in g.get("augments") or []],
+            })
+
     rank = (store.ranks.get("heroes") or {}).get(hid, {})
     n_heroes = len(store.ranks.get("heroes") or {}) or None
     status = store.status()
@@ -127,5 +171,7 @@ def hero_panel(store, hero_key, k: int = 300, *, allow_network: bool = True) -> 
         "splash": data.get("splash"),
         "win_source": ag.get("label") or "暂无 OP.GG 数据", "summoners": summoners,
         "summoner_source": sum_src if summoners else "", "summoner_source_date": str(status.get("dataset_snapshot") or "")[:10] or None,
-        "item_stats": item_stats,
+        "item_stats": item_stats, "item_source": item_src if item_stats else "",
+        "augment_combos": augment_combos,
+        "playstyle_guides": playstyle_guides,
     }

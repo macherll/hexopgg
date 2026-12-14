@@ -1235,6 +1235,8 @@ class ControlPanel(QWidget):
             sk = buildview.skills_line(d, show_win)
             if sk:
                 parts.append(sk)
+            parts.extend(buildview.guides_lines(d, self.engine.icons, size=20, compact=True))
+            parts.extend(buildview.combos_lines(d, show_win, compact=True))
             opgg_top = [a for a in d.get("augments", [])
                         if a.get("source") == "opgg" and a.get("score") is not None]
             if opgg_top:

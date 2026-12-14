@@ -69,9 +69,25 @@ def lines(d: dict, icons, show_win: bool, size: int = 24, compact: bool = False)
             st_txt = stat(s)
             out.append(f"　{spell_pair(icons, s, size)}" + (f" <span style='color:{GRAY}'>{st_txt}</span>" if st_txt else ""))
 
-    its = (d.get("item_stats") or [])[: 4 if compact else 6]
-    if its:  # 统计数据里的装备（数据里有 hero_items.json 才有）
-        out.append("<b>常出装备</b>　" + "　".join(item(icons, x["item"], size) + wr(x.get("win")) for x in its))
+    its = (d.get("item_stats") or [])[: 6 if compact else 10]
+    if its:  # 高胜率单件装备（覆盖 AD/AP 等多流派高胜率核心装）
+        hi_col = "#5fd38d" if compact else "#2e9d5b"
+
+        def item_wr(x):
+            w = x.get("win")
+            if not show_win or w is None:
+                return ""
+            col = hi_col if w >= 0.52 else GRAY
+            return f" <span style='color:{col}'>{_pct(w)}</span>"
+
+        label_txt = "高胜率散件" if d.get("item_source") == "aramgg" else "常出装备"
+        if compact:
+            out.append(f"<b>{label_txt}</b>　" + "　".join(item(icons, x["item"], size) + item_wr(x) for x in its))
+        else:
+            out.append(f"<b>{label_txt}</b> <span style='color:{GRAY}'>按单件胜率排序，含多流派核心装</span>")
+            out.append("　" + "　".join(item(icons, x["item"], size) + item_wr(x) for x in its[:5]))
+            if len(its) > 5:
+                out.append("　" + "　".join(item(icons, x["item"], size) + item_wr(x) for x in its[5:10]))
 
     def core(c):
         separator = " → " if c.get("ordered") is True else " + "
@@ -82,10 +98,53 @@ def lines(d: dict, icons, show_win: bool, size: int = 24, compact: bool = False)
         band = d.get("core_band")
         out.append("<b>核心三件</b>" + (f" <span style='color:{GRAY}'>{escape(band)}</span>" if band else ""))
         out.extend("　" + core(c) for c in cores[:3])
-    shoes = (b.get("shoes") or [])[:2]
+    shoes = (b.get("shoes") or [])[:3]
     if shoes:
         out.append("<b>鞋子</b>　" + "　".join(item(icons, x["item"], size) + (wr(x.get("win")) if x.get("win") is not None else "") for x in shoes))
     if b.get("start"):
         s = b["start"][0]
         out.append("<b>出门装</b>　" + " + ".join(item(icons, x, size) for x in s.get("items") or []) + (wr(s.get("win")) if s.get("win") is not None else ""))
+    return out
+
+
+def combos_lines(d: dict, show_win: bool = True, compact: bool = False) -> list[str]:
+    """高胜率三海克斯组合 TOP N（aramgg 真实对局组合统计）。"""
+    combos = (d.get("augment_combos") or [])[: 2 if compact else 5]
+    if not combos:
+        return []
+    hi_col = "#5fd38d" if compact else "#2e9d5b"
+    out = ["<b>高胜率海克斯组合</b>"]
+    for c in combos:
+        names = " + ".join(escape(str(a.get("name") or a.get("id") or "")) for a in c.get("augments") or [])
+        if not names:
+            continue
+        stat = ""
+        if show_win and c.get("win") is not None:
+            g = c.get("games")
+            g_txt = f" ({g}局)" if g else ""
+            stat = f" <b style='color:{hi_col}'>{_pct(c['win'])}</b><span style='color:{GRAY}'>{g_txt}</span>"
+        out.append(f"　{names}{stat}")
+    return out
+
+
+def guides_lines(d: dict, icons, size: int = 22, compact: bool = False) -> list[str]:
+    """多流派 / 特色玩法攻略卡片（如塞拉斯 AD/AP 两套玩法、黑科技六神装等）。"""
+    guides = (d.get("playstyle_guides") or [])[: 2 if compact else 3]
+    if not guides:
+        return []
+    link_col = "#62a8ff" if compact else "#2b6cb0"
+    out = ["<b>多流派 / 特色玩法</b>"]
+    for g in guides:
+        title = escape(str(g.get("title") or ""))
+        url = str(g.get("url") or "")
+        summary = escape(str(g.get("summary") or ""))
+        if compact and len(summary) > 64:
+            summary = summary[:64] + "…"
+        head = f"<a href='{escape(url)}' style='color:{link_col}'>{title}</a>" if (url and not compact) else f"<b>{title}</b>"
+        out.append(f"　{head}")
+        g_items = g.get("items") or []
+        if g_items:
+            out.append("　　" + " + ".join(item(icons, x, size) for x in g_items[:6]))
+        if summary:
+            out.append(f"　　<span style='color:{GRAY}'>{summary}</span>")
     return out
