@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -20,7 +21,18 @@ from lolhex.config import atomic_write_text  # noqa: E402
 from lolhex.data.opgg import BUNDLED_OPGG_DIR, OPGG_DATA_FILE, fetch_full_dataset, validate_dataset  # noqa: E402
 
 
+def _ensure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main(argv=None) -> int:
+    _ensure_utf8_stdio()
     ap = argparse.ArgumentParser(description="从 OP.GG 同步海克斯大乱斗内置数据")
     ap.add_argument("--out", type=Path, default=BUNDLED_OPGG_DIR / OPGG_DATA_FILE, help="输出 JSON 路径")
     ap.add_argument("--workers", type=int, default=10, help="并发线程数")
@@ -29,11 +41,13 @@ def main(argv=None) -> int:
 
     t0 = time.monotonic()
     last_print = [0]
+    print_lock = threading.Lock()
 
     def on_progress(done: int, total: int) -> None:
-        if done == total or done - last_print[0] >= 20:
-            last_print[0] = done
-            print(f"进度：{done}/{total}", flush=True)
+        with print_lock:
+            if done == total or done - last_print[0] >= 20:
+                last_print[0] = done
+                print(f"进度：{done}/{total}", flush=True)
 
     data = fetch_full_dataset(
         include_builds=not args.no_builds,
