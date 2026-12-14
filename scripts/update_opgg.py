@@ -1,4 +1,4 @@
-"""从 OP.GG 抓取全英雄海克斯大乱斗数据，写入 lolhex/data/opgg_bundled/opgg_data.json。
+"""从 OP.GG 抓取全英雄海克斯大乱斗数据，写入 lolhex/data/opgg_bundled/opgg_data.json.gz 与 meta.json。
 
 用法：
     python scripts/update_opgg.py
@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 import threading
 import time
@@ -17,8 +16,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from lolhex.config import atomic_write_text  # noqa: E402
-from lolhex.data.opgg import BUNDLED_OPGG_DIR, OPGG_DATA_FILE, fetch_full_dataset, validate_dataset  # noqa: E402
+from lolhex.data.opgg import (  # noqa: E402
+    BUNDLED_OPGG_DIR,
+    OPGG_DATA_FILE,
+    OPGG_DATA_GZ_FILE,
+    fetch_full_dataset,
+    save_dataset,
+    validate_dataset,
+)
 
 
 def _ensure_utf8_stdio() -> None:
@@ -34,12 +39,14 @@ def _ensure_utf8_stdio() -> None:
 def main(argv=None) -> int:
     _ensure_utf8_stdio()
     ap = argparse.ArgumentParser(description="从 OP.GG 同步海克斯大乱斗内置数据")
-    ap.add_argument("--out", type=Path, default=BUNDLED_OPGG_DIR / OPGG_DATA_FILE, help="输出 JSON 路径")
+    ap.add_argument("--out", type=Path, default=BUNDLED_OPGG_DIR, help="输出目录（默认 lolhex/data/opgg_bundled）")
     ap.add_argument("--workers", type=int, default=10, help="并发线程数")
     ap.add_argument("--no-builds", action="store_true", help="跳过出装页抓取，只抓海克斯数据")
     ap.add_argument("--no-extras", action="store_true", help="跳过补充数据源（aramgg 高胜率散件/组合 + hhaef 多流派攻略）")
+    ap.add_argument("--keep-plain", action="store_true", help="同时保留未压缩的 opgg_data.json（默认只保留压缩包）")
     args = ap.parse_args(argv)
 
+    out_dir = args.out.parent if args.out.suffix in (".json", ".gz") else args.out
     t0 = time.monotonic()
     last_print = [0]
     print_lock = threading.Lock()
@@ -57,16 +64,20 @@ def main(argv=None) -> int:
         progress=on_progress,
     )
     validate_dataset(data)
-    atomic_write_text(args.out, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+    meta = save_dataset(out_dir, data, write_plain=args.keep_plain)
+    if not args.keep_plain:
+        plain = out_dir / OPGG_DATA_FILE
+        if plain.is_file():
+            plain.unlink()
     elapsed = time.monotonic() - t0
-    size_kb = args.out.stat().st_size / 1024
+    size_kb = meta["size"] / 1024
     ex = data.get("extras") or {}
     ex_tail = (f" · 补充装备 {len(ex.get('hero_items') or {})} 英雄 / "
                f"组合 {len(ex.get('hero_combos') or {})} / 攻略 {len(ex.get('hero_guides') or {})}") if ex else ""
     print(
         f"完成：{data['patch']} 版本 · {len(data['heroes'])} 英雄 · "
         f"{len(data['global_augments'])} 全局海克斯 · {len(data['hero_builds'])} 出装{ex_tail} "
-        f"({size_kb:.1f} KB, {elapsed:.1f}s) -> {args.out}"
+        f"({size_kb:.1f} KB gz, {elapsed:.1f}s) -> {out_dir / OPGG_DATA_GZ_FILE}"
     )
     return 0
 

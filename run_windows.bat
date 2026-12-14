@@ -22,7 +22,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-if not exist "lolhex\data\opgg_bundled\opgg_data.json" (
+if not exist "lolhex\data\opgg_bundled\opgg_data.json.gz" if not exist "lolhex\data\opgg_bundled\opgg_data.json" (
     echo [HexOPGG] 未检测到内置 OP.GG 数据，正在首次抓取...
     ".venv\Scripts\python.exe" scripts\update_opgg.py --workers 12
     if errorlevel 1 (

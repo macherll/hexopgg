@@ -1,4 +1,4 @@
-# 打包：PyInstaller 生成程序目录 → GUI 自检 → package.ps1 出 Inno Setup 安装版 + 便携版 ZIP + SHA256SUMS.txt。
+﻿# 打包：PyInstaller 生成程序目录 → GUI 自检 → package.ps1 出 Inno Setup 安装版 + 便携版 ZIP + SHA256SUMS.txt。
 # 用法（PowerShell 7）：pwsh -NoProfile -File packaging/build.ps1 [-PythonExe <python>] [-InnoCompiler <ISCC.exe>] [-PortableOnly] [-TestTag test.1] [-Official]
 # -Official：打官方包，lolhex 里必须先放好官方模块（不公开，见 lolhex/official.py）；缺了、坏了都不出包
 # -PortableOnly：只出便携版（测试版自己用，不需要 Inno Setup）
@@ -37,11 +37,12 @@ if ($marks) {
 $version = (& $py -c "import pathlib,lolhex; assert pathlib.Path(lolhex.__file__).resolve() == pathlib.Path('lolhex/__init__.py').resolve(), 'Python imported lolhex outside the current checkout'; print(lolhex.__version__)").Trim()
 if ($LASTEXITCODE) { throw 'Python 没有使用当前源码目录，不能打包' }
 Write-Host "版本 $version"
+$opggGz = Join-Path $root 'lolhex\data\opgg_bundled\opgg_data.json.gz'
 $opggJson = Join-Path $root 'lolhex\data\opgg_bundled\opgg_data.json'
-if (-not (Test-Path $opggJson)) {
+if (-not (Test-Path $opggGz) -and -not (Test-Path $opggJson)) {
     throw '缺少内置 OP.GG 数据：先运行 python scripts/update_opgg.py'
 }
-& $py -c "import json, pathlib; from lolhex.data.opgg import validate_dataset; d = json.loads(pathlib.Path('lolhex/data/opgg_bundled/opgg_data.json').read_text('utf-8')); validate_dataset(d); print('内置 OP.GG 数据', d['patch'], len(d['heroes']), '英雄')"
+& $py -c "from lolhex.data.opgg import BUNDLED_OPGG_DIR, load_dataset; d = load_dataset(BUNDLED_OPGG_DIR); assert d, 'empty'; print('内置 OP.GG 数据', d['patch'], len(d['heroes']), '英雄')"
 if ($LASTEXITCODE) { throw '内置 OP.GG 数据校验失败' }
 
 $originalPath = $env:PATH

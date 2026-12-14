@@ -203,16 +203,17 @@ def _sha_from_sums(assets: list[dict], name: str, timeout: float) -> str | None:
 
 
 def check(current: str, timeout: float = 8, strict: bool = False, api: str = API,
-          mirrors=VERSION_MIRRORS, probe_hosts=PROBE_HOSTS, site: str | None = SITE_LATEST) -> dict | None:
-    """有新版本返回它的信息，没有或查不到返回 None。先问官网，不通再问 GitHub（传入镜像时最后问镜像）。
+          mirrors=VERSION_MIRRORS, probe_hosts=PROBE_HOSTS, site: str | None = SITE_LATEST,
+          allow_public: bool = True) -> dict | None:
+    """有新版本返回它的信息，没有或查不到返回 None。先问官网（有官方模块时），不通再问 GitHub Releases。
     strict=True（用户手动点"检查更新"）时查不到就抛异常，好告诉用户是没新版本还是没连上。
-    site 用默认值时按云控的官网地址顺序问（换了新官网先问新的，内置的最后）。
-    没有官方模块（自己打的包）不查；官方包的模块坏了照常查 GitHub，好让它更新回来。"""
-    if not official.updatable():
+    HexOPGG 开源正式版默认允许直接查 GitHub Releases（allow_public=True），核对 SHA-256 后可安全下载安装。"""
+    if not allow_public and not official.updatable():
         if strict:
             raise NotOfficial("这不是官方安装包，不会自动更新")
         return None
-    for url in (official.urls("latest", cloud.sites()) if site == SITE_LATEST else [site] if site else []):
+    site_urls = (official.urls("latest", cloud.sites()) if site == SITE_LATEST else [site] if site else [])
+    for url in site_urls:
         try:
             return check_site(current, min(timeout, 6), url)
         except (requests.RequestException, ValueError, KeyError, TypeError) as e:
@@ -258,7 +259,7 @@ def download(info: dict, progress=None, folder: Path | None = None, slow_bps: fl
     """下载安装包，核对 SHA-256 后再替换目标文件。progress(已下载字节, 总字节)。
     下了 slow_after_s 秒平均速度还低于 slow_bps 就停下，抛 SlowDownload（国内连 GitHub 常见）。"""
     import time
-    folder = Path(folder or Path(tempfile.gettempdir()) / "aramhex-update")
+    folder = Path(folder or Path(tempfile.gettempdir()) / "hexopgg-update")
     folder.mkdir(parents=True, exist_ok=True)
     dest = folder / info["file"]
     h = hashlib.sha256()

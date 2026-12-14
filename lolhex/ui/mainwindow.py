@@ -242,6 +242,8 @@ class OpggSyncWorker(QThread):
             tail = f"（{st.get('dataset_patch') or '?'} 版本，{st.get('dataset_heroes') or 0} 英雄）" if st.get("dataset") else ""
             if changed:
                 self.done.emit(True, f"OP.GG 数据已更新{tail}。", True)
+            elif st.get("sync_status") == "held":
+                self.done.emit(False, "正在选英雄或对局中，暂不同步 OP.GG 数据，请本局结束后再试。", False)
             elif st.get("sync_error"):
                 self.done.emit(False, f"同步 OP.GG 数据失败：{st['sync_error']}", False)
             else:
@@ -1095,6 +1097,8 @@ class MainWindow(QMainWindow):
         self._panel_hero = None
         if changed:
             self._shown_note = (getattr(self.engine.store, "data_note", None) or {}).get("id")
+            if hasattr(self.engine, "_reevaluate"):
+                self.engine._reevaluate()
         self.refresh()
         if ok:
             QMessageBox.information(self, "OP.GG 数据同步", msg)
@@ -1166,7 +1170,7 @@ class MainWindow(QMainWindow):
 
     def _check_failed(self, msg: str):
         logging.getLogger(__name__).warning("检查更新失败：%s", msg)
-        own_build = not official.updatable()  # 自己打的包不走官方更新通道，不是失败
+        own_build = "不是官方安装包" in str(msg)
         if own_build:
             text = ((self._data_msg or "OP.GG 数据检查完成。")
                     + "\n\n当前为开源自编译版本，可前往 GitHub Releases 查看新版本。")
@@ -1191,8 +1195,8 @@ class MainWindow(QMainWindow):
             return
         self._update_info = info
         notes = f"<br><span style='color:#777'>{escape(info['notes'][:200])}</span>" if info.get("notes") else ""
-        # 打包后的程序都能先试增量更新；源码运行时只有带安装包地址的才能直接装
-        direct = patch.install_root() is not None or (bool(info.get("url")) and not is_portable())
+        # 只有官方包走增量更新；开源安装版直接从 GitHub 下载安装包，便携版/无直链直接打开下载页
+        direct = (official.available() and patch.install_root() is not None) or (bool(info.get("url")) and not is_portable())
         self.update_text.setText(f"<b>有新版本 {info['version']}</b>（当前 {__version__}）{notes}")
         self.btn_update.setText("立即更新" if direct else "去下载")
         self.update_bar.show()
@@ -1217,9 +1221,9 @@ class MainWindow(QMainWindow):
     def _start_update(self):
         if not self._update_info or (self._worker and self._worker.isRunning()):
             return
-        # 源码运行、又没有安装包地址：只能打开下载页
-        if patch.install_root() is None and (is_portable() or not self._update_info.get("url")):
-            webbrowser.open(cloud.site())
+        # 便携版、源码运行或无安装包直链（且非官方增量包）：直接打开 GitHub Release / 官网下载页
+        if not (official.available() and patch.install_root() is not None) and (is_portable() or not self._update_info.get("url")):
+            webbrowser.open(self._update_info.get("page") or update.download_page())
             return
         if self._busy():
             # 选英雄时也不更新：重启那几十秒正好错过选英雄界面，这局就认不出英雄（10-29 日志：1.1.2→1.1.3 更新后 48 局）
@@ -1341,10 +1345,11 @@ class MainWindow(QMainWindow):
             self.about_data.setText(f"{data_label}：" + data_status_html(dd))
         dp = dd.get("data_progress")
         if dp:
+            unit = dp.get("unit") or ("count" if is_opgg_data else "bytes")
             show_progress(self.data_progress,
                           "OP.GG 数据同步中" if is_opgg_data else "统计数据更新中",
                           dp.get("done"), dp.get("total"),
-                          unit="count" if is_opgg_data else "bytes")
+                          unit=unit)
         else:
             self.data_progress.hide()
 

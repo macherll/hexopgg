@@ -62,6 +62,18 @@ def _make_session() -> requests.Session:
     return s
 
 
+def _retry_after_seconds(resp: requests.Response, default: float) -> float:
+    raw = (resp.headers.get("Retry-After") or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return min(val, 30.0)
+        except ValueError:
+            pass
+    return default
+
+
 def _get_json(session: requests.Session, url: str, *, timeout: float = 15, retries: int = 2):
     last: Exception | None = None
     for attempt in range(retries + 1):
@@ -72,9 +84,13 @@ def _get_json(session: requests.Session, url: str, *, timeout: float = 15, retri
             last = http.FetchError(f"HTTP {r.status_code} {url}")
             if r.status_code in (403, 404):
                 break
+            if r.status_code == 429:
+                time.sleep(_retry_after_seconds(r, 1.0 * (2 ** attempt)))
+                continue
         except (requests.RequestException, ValueError) as e:
             last = e
-        time.sleep(0.35 * (attempt + 1))
+        if attempt < retries:
+            time.sleep(0.35 * (attempt + 1))
     raise http.FetchError(str(last))
 
 
@@ -231,10 +247,9 @@ def fetch_extras(
     cancel=None,
 ) -> dict:
     """并发抓取 aramgg 高胜率装备/三海克斯组合与 hks.hhaef.com 多流派攻略。"""
-    session = _make_session()
-    items_catalog = parse_items_catalog(_get_json(session, ITEMS_URL, timeout=timeout))
-
-    guides_raw = _get_json(session, GUIDES_LIST_URL, timeout=timeout)
+    with _make_session() as session:
+        items_catalog = parse_items_catalog(_get_json(session, ITEMS_URL, timeout=timeout))
+        guides_raw = _get_json(session, GUIDES_LIST_URL, timeout=timeout)
     focused_guides = select_focused_guides((guides_raw or {}).get("articles") or [])
 
     hero_items: dict[str, list[dict]] = {}
@@ -256,12 +271,15 @@ def fetch_extras(
             progress(cur, total_tasks)
 
     tls = threading.local()
+    created_sessions: list[requests.Session] = []
 
     def thread_session() -> requests.Session:
         s = getattr(tls, "session", None)
         if s is None:
             s = _make_session()
             tls.session = s
+            with lock:
+                created_sessions.append(s)
         return s
 
     def fetch_one_hero(hid: str) -> None:
@@ -297,14 +315,21 @@ def fetch_extras(
             for hid in art.get("target_heroes") or []:
                 hero_guides.setdefault(str(hid), []).append(card)
 
-    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 8))) as pool:
-        futs = [pool.submit(fetch_one_hero, str(hid)) for hid in hero_ids]
-        futs += [pool.submit(fetch_one_guide, art) for art in focused_guides]
-        for fut in as_completed(futs):
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 8))) as pool:
+            futs = [pool.submit(fetch_one_hero, str(hid)) for hid in hero_ids]
+            futs += [pool.submit(fetch_one_guide, art) for art in focused_guides]
+            for fut in as_completed(futs):
+                try:
+                    fut.result()
+                except Exception as e:
+                    log.debug("补充数据抓取异常：%s", e)
+    finally:
+        for s in created_sessions:
             try:
-                fut.result()
-            except Exception as e:
-                log.debug("补充数据抓取异常：%s", e)
+                s.close()
+            except Exception:
+                pass
 
     for rows in hero_guides.values():
         rows.sort(key=lambda r: r.get("date") or "", reverse=True)

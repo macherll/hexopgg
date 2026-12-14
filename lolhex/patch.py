@@ -99,8 +99,8 @@ def manifest_sources(version: str) -> list[str]:
 
 SOURCES = sources_for("0")  # 只用作默认值的形状；实际按要更新到的版本取 sources_for(version)
 # 会随我们发版变化的文件；其余都是第三方库（Qt、OpenCV、识别模型……），变了就要完整安装包
-EXE = "AramHex.exe"
-PATCHABLE_PREFIXES = ("AramHex.exe", "_internal/base_library.zip", "_internal/lolhex/")
+EXE = "HexOPGG.exe"
+PATCHABLE_PREFIXES = ("HexOPGG.exe", "_internal/base_library.zip", "_internal/lolhex/")
 LOCAL_MARKERS = {"debug.txt", "portable.txt"}  # 程序旁的本机开关，各台电脑不一样，不算程序文件
 STAGING, BACKUP = "_update_new", "_update_old"  # STAGING 是旧更新器的目录
 STAGE_ROOT = "_update_stage"
@@ -110,14 +110,14 @@ SETUP_RETIRED = ("_setup_old.retired", "_setup_old.retired2", "_setup_old/retire
 # 以前是全机共用的 Global\ 互斥体，别的本机用户能抢先占住、让这里的安装和更新超时；改成目录里的文件后，
 # 只有能写这个目录的人才能占，不同目录（别的用户、便携版）互不等待，同一目录换什么写法都是同一把锁，
 # 进程被强行结束时系统自动关掉句柄、锁随之释放
-TRANSACTION_LOCK = ".aramhex-install.lock"
+TRANSACTION_LOCK = ".hexopgg-install.lock"
 MAX_PATH_LEN = 259  # Windows PowerShell 5.1 挪文件不支持更长的路径（MAX_PATH 260 含结尾的 0）
-APPLY_MUTEX = "AramHexApplyUpdate"  # 和 packaging/LolHex.iss 里的 ApplyMutex 一致
+APPLY_MUTEX = "HexOPGGApplyUpdate"  # 和 packaging/LolHex.iss 里的 ApplyMutex 一致
 # 1.3.1：命名互斥体默认只在本会话可见；再占一个 Global\ 的，另一个会话（远程桌面、切换用户）里的安装器也会等
 APPLY_MUTEX_GLOBAL = "Global\\" + APPLY_MUTEX
 ROLLBACK_INCOMPLETE = "update-rollback-incomplete.txt"  # 有这个文件就说明旧文件没全部还原，_update_old 不能删
 UPDATE_INTERRUPTED = "Incremental update did not finish."
-UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{1107079E-6C48-46FD-938D-04B1C3EA9A72}_is1"
+UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{8B6E4A1D-2F93-4C7E-9A51-7D0F6E3B9C42}_is1"
 
 
 class NotWritable(Exception):
@@ -767,7 +767,7 @@ def apply_script(root: Path, changed: list[str], stale: list[str], pid: int, ver
         # 对方可能仍在换文件，此时不自动运行安装目录里的 exe。
         *(["  try { (New-Object -ComObject WScript.Shell).Popup(" +
           q("另一个安装或更新尚未结束。请稍后重新打开助手，再试一次。") +
-          ", 20, 'AramHex', 48) | Out-Null } catch { }",
+          ", 20, 'HexOPGG', 48) | Out-Null } catch { }",
           "  Remove-Item -LiteralPath $new -Recurse -Force -ErrorAction SilentlyContinue",
           "  Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue"] if prepared and relaunch else []),
         "  exit 7",
@@ -786,8 +786,8 @@ def apply_script(root: Path, changed: list[str], stale: list[str], pid: int, ver
         # 或者占着文件让这次更新失败。挪文件前结束它们：只看这个目录下的 AramHex.exe，不碰别处装的
         # 1.3.1 复核：每条语句单独一行。以前拼成一行、语句之间没有分号，PowerShell 整个脚本解析失败，一个文件都没换
         "function Stop-Strays {",
-        "  $exe = [IO.Path]::GetFullPath((Join-Path $root 'AramHex.exe'))",
-        "  $hit = @(Get-Process -Name 'AramHex' -ErrorAction SilentlyContinue | Where-Object {"
+        "  $exe = [IO.Path]::GetFullPath((Join-Path $root 'HexOPGG.exe'))",
+        "  $hit = @(Get-Process -Name 'HexOPGG' -ErrorAction SilentlyContinue | Where-Object {"
         " $_.Id -ne $PID -and $_.Path -and ([IO.Path]::GetFullPath($_.Path) -ieq $exe) })",
         "  foreach ($p in $hit) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }",
         "  if ($hit.Count) { Start-Sleep -Seconds 2 }",
@@ -945,7 +945,7 @@ def launch_apply(root: Path, changed: list[str], stale: list[str], version: str,
                  *, prepared: PreparedPatch | None = None) -> Path:
     """写出并启动替换脚本。调用后助手应当马上退出，让出文件。"""
     body = apply_script(root, changed, stale, pid or os.getpid(), version, relaunch, prepared=prepared)
-    with tempfile.NamedTemporaryFile(mode="w", prefix="aramhex-apply-", suffix=".ps1", delete=False,
+    with tempfile.NamedTemporaryFile(mode="w", prefix="hexopgg-apply-", suffix=".ps1", delete=False,
                                      encoding="utf-8-sig") as f:
         script = Path(f.name)
         f.write(body)  # Windows PowerShell 5.1 要 BOM 才按 UTF-8 读中文路径
@@ -1085,7 +1085,7 @@ def check_path_length(root: Path, rels: list[str]) -> None:
 
 
 def _check_writable(root: Path) -> None:
-    probe = Path(root) / f".aramhex-write-test-{os.getpid()}"
+    probe = Path(root) / f".hexopgg-write-test-{os.getpid()}"
     try:
         probe.write_bytes(b"")
         probe.unlink()

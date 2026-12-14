@@ -20,11 +20,11 @@ jobs:
         run: pip install requests
       - name: Fetch latest OP.GG ARAM Mayhem dataset
         run: python scripts/update_opgg.py --workers 12
-      - name: Commit updated opgg_data.json if changed
+      - name: Commit updated opgg_bundled dataset if changed
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add lolhex/data/opgg_bundled/opgg_data.json
+          git add lolhex/data/opgg_bundled/
           if git diff --cached --quiet; then
             echo "No changes to bundled OP.GG dataset."
           else

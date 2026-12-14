@@ -1,0 +1,11 @@
+{
+  "schema_version": 2,
+  "source": "opgg",
+  "file": "opgg_data.json.gz",
+  "patch": "16.24",
+  "fetched_at": "2026-12-14T11:00:09+08:00",
+  "fetched_ts": 1797219802,
+  "heroes": 173,
+  "sha256": "f41208bca49a2962c4ba0c33b9abe9e89115dd6246ae7d382a9fd21a9f1eee60",
+  "size": 317217
+}

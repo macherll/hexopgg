@@ -351,6 +351,9 @@ class BadgeLayer(_Layer):
                 meta.insert(0, "未识别英雄 · 按 OP.GG 全英雄" if basis.startswith("opgg") else "未识别英雄 · 按全英雄数据")
             if meta:
                 lines.append(" · ".join(meta))
+            ch = r.get("combo_hint")
+            if ch and ch.get("partners") and show_win:
+                lines.append(f"组合 {ch['win'] * 100:.1f}% · 搭 {'+'.join(ch['partners'][:2])}")
             # 标题框只是标题文字那么宽（还没校准时）：字长的（尊我为王那句）按字撑开，不让底框比字窄
             w = max(170.0, x1 - x0, fm_big.horizontalAdvance(label) + 20,
                     max((fm_small.horizontalAdvance(ln) for ln in lines), default=0) + 16)
@@ -1327,7 +1330,8 @@ class Overlay:
         """处理按键时重新核对前台，丢弃切出游戏前排队的消息。"""
         if not self.visible:
             return
-        snap = self.engine.snapshot()
+        snap_fn = getattr(self.engine, "snapshot_cached", self.engine.snapshot)
+        snap = snap_fn()
         game = win.find_game_window()
         target = game or win.find_client_window()
         playing = snap.get("phase") == "ingame" if game else (
@@ -1349,7 +1353,8 @@ class Overlay:
         if not getattr(self, "visible", True):
             self.hotkey.sync(self.engine.settings.overlay_hotkey, False)
             return
-        snap = self.engine.snapshot()
+        snap_fn = getattr(self.engine, "snapshot_cached", self.engine.snapshot)
+        snap = snap_fn()
         if snap.get("vision", {}).get("blank") and not getattr(self, "_blank_warned", False):
             self._blank_warned = True  # 每次打开软件最多提醒一次
             notify = getattr(self, "notify", None)

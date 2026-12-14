@@ -165,14 +165,17 @@ class Engine:
         self._rescan = threading.Event()
         self._detector = None  # 延迟创建，避免没进游戏就加载 OCR 模型
         self._icon_bank = None  # 英雄头像库，头像下载好后创建
-        from .data.icons import IconCache
-        self.icons = IconCache(self.home / "data" / "img", allow_network=False)
+        from .data.icons import TENCENT_HOSTS, IconCache
+        # 允许按需下载 aramgg / OP.GG 等非腾讯 CDN 的新装备图标，同时仍保持运行时零腾讯请求
+        self.icons = IconCache(self.home / "data" / "img", allow_network=True, blocked_hosts=TENCENT_HOSTS)
         self._cs_memo = None    # 选人界面各位置的识别结果缓存（champselect.Memo）
         self._manual_hero = False
         self._cs_last_seen = 0.0  # 上次在选英雄界面里的时刻（time.monotonic）
         self._cs_gone_since = None  # 扫描确认离开选英雄界面的时刻；客户端不在前台（没扫描）不算离开
         self._last_eval_log = None  # 同一个三选一只记一次评估结果
         self._evaluation_revision = 0
+        self._state_version = 0
+        self._snapshot_cache: tuple[tuple, dict] | None = None
         self._panel_cache: tuple[str | None, dict | None] = (None, None)
         self.state: dict = {
             "phase": None,  # None / client / ingame
@@ -193,10 +196,17 @@ class Engine:
     def stop(self) -> None:
         self._stop.set()
         self._data_wake.set()
+        icons = getattr(self, "icons", None)
+        if icons is not None and hasattr(icons, "close"):
+            icons.close()
 
     def cloud_changed(self) -> None:
         """收到云控后让后台重算资料到期时间，不能继续等待旧的长间隔。"""
         self._data_wake.set()
+
+    def _bump_state(self) -> None:
+        self._state_version = getattr(self, "_state_version", 0) + 1
+        self._snapshot_cache = None
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -208,6 +218,33 @@ class Engine:
         s["candidates"] = [self.store.heroes.get(h, {"id": h}) for h in s["hero_candidates"]]
         return s
 
+    def snapshot_cached(self) -> dict:
+        """供高频浮窗轮询（250ms）使用的只读快照：状态与数据未变化时复用上次拷贝，避免每帧 deepcopy。"""
+        st = self.store
+        data_key = (
+            id(getattr(st, "opgg_data", None)),
+            id(getattr(st, "dataset", None)),
+            getattr(st, "sync_progress", None),
+            getattr(st, "sync_error", None),
+            getattr(st, "last_error", None),
+            getattr(st, "data_updated_at", None),
+            id(getattr(st, "data_note", None)),
+            id(getattr(st, "data_offer", None)),
+        )
+        key = (
+            getattr(self, "_state_version", 0),
+            self.settings.show_winrate,
+            self.settings.badge_position,
+            self.on_demand(),
+            data_key,
+        )
+        cached = getattr(self, "_snapshot_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        snap = self.snapshot()
+        self._snapshot_cache = (key, snap)
+        return snap
+
     def on_demand(self) -> bool:
         """对局中按需显示浮窗按钮。玩家在设置页选了「一直显示」（1.3.1）就不按需；
         云控 features.overlay_pin_option=false 时不看玩家的选择，回到 1.3.0（只看 overlay_on_demand）。"""
@@ -217,6 +254,7 @@ class Engine:
     def _set(self, **kw) -> None:
         with self._lock:
             self.state.update(kw)
+            self._bump_state()
 
     # ---------- 玩家操作 ----------
 
@@ -252,6 +290,7 @@ class Engine:
                 return
             offer["slots"][index] = augment_id
             offer["corrected"] = True
+            self._bump_state()
         self._reevaluate()
 
     def rescan(self) -> None:
@@ -276,7 +315,9 @@ class Engine:
             self._scan_epoch = getattr(self, "_scan_epoch", 0) + 1
         if self._detector:
             self._detector.reset_calibration()
-        self.state["vision"]["calibrated"] = False
+        with self._lock:
+            self.state["vision"]["calibrated"] = False
+            self._bump_state()
         self._rescan.set()
 
     def hero_panel(self, hero_key) -> dict | None:
@@ -561,6 +602,7 @@ class Engine:
             cs = self.state.get("champ_select")
             if cs and cs.get("cards"):
                 self.state["champ_select"] = {k: v for k, v in cs.items() if k != "cards"}
+                self._bump_state()
 
     def _try_texts(self, texts: list[str], fn):
         """界面上的字有几种写法时（中文：简体、繁中）挨个试。上次认到的那种先试，简体每次都试；
@@ -615,6 +657,7 @@ class Engine:
             self._evaluation_revision += 1
             self.state.update(hero_id=None, hero_source=None, hero_candidates=[],
                               offer=None, evaluation=None)
+            self._bump_state()
 
     def _on_game_end(self) -> None:
         self._clear_selection()
@@ -847,14 +890,20 @@ class Engine:
                 self._log_full_scans()
                 self._log_vision_errors()
                 capture.release()  # 不在局内就关掉截屏实例：它占着上次截图大小的位图（4K 约 33MB），挂托盘时不该一直留着
-                self.state["vision"]["status"] = "idle"
+                if self.state["vision"].get("status") != "idle":
+                    with getattr(self, "_lock", nullcontext()):
+                        self.state["vision"]["status"] = "idle"
+                        self._bump_state()
                 self._rescan.wait(1.0)
                 self._rescan.clear()
                 continue
             hwnd = win.find_game_window()
             rect = win.client_rect(hwnd)
             if not rect or not win.is_foreground(hwnd):
-                self.state["vision"]["status"] = "paused"
+                if self.state["vision"].get("status") != "paused":
+                    with getattr(self, "_lock", nullcontext()):
+                        self.state["vision"]["status"] = "paused"
+                        self._bump_state()
                 self._stop.wait(0.5)
                 continue
             if self._detector is None:
@@ -957,7 +1006,12 @@ class Engine:
                     self._stop.wait(backoff)
             else:
                 self._mem_streak = 0
-            self.state["vision"].update(status="scanning", calibrated=det.confirmed_for(rect.width, rect.height))
+            calibrated = det.confirmed_for(rect.width, rect.height)
+            if (self.state["vision"].get("status") != "scanning"
+                    or self.state["vision"].get("calibrated") != calibrated):
+                with getattr(self, "_lock", nullcontext()):
+                    self.state["vision"].update(status="scanning", calibrated=calibrated)
+                    self._bump_state()
             if ran and getattr(self, "_scan_discarded", False):
                 # 不把“旧画面被丢弃”累计成三次读空，也不再用旧客户区触发整块兜底。
                 visible, misses, proven, verify_layout = False, 0, None, False
@@ -1010,6 +1064,7 @@ class Engine:
             current = self.state.get("offer")
             if context[0] == getattr(self, "_scan_epoch", 0) or (current or {}).get("_scan_context") == context:
                 self.state.update(offer=None, evaluation=None)
+                self._bump_state()
         now = time.monotonic()
         if now - getattr(self, "_scan_discard_logged_at", float("-inf")) >= 60:
             self._scan_discard_logged_at = now
@@ -1036,8 +1091,10 @@ class Engine:
             frame = capture.grab(rect if full else det.strip_rect(rect))
             captured = time.perf_counter()
             blank = check_blank and capture.is_blank(frame)
-            if check_blank:
-                self.state["vision"]["blank"] = blank
+            if check_blank and self.state["vision"].get("blank") != blank:
+                with getattr(self, "_lock", nullcontext()):
+                    self.state["vision"]["blank"] = blank
+                    self._bump_state()
             if blank:
                 outcome = "blank"
             else:
@@ -1157,12 +1214,14 @@ class Engine:
             if offer is None:
                 self._evaluation_revision += 1
                 self.state.update(offer=None, evaluation=None)
+                self._bump_state()
                 return
             if self.state["phase"] != "ingame" or (context and context[0] != getattr(self, "_scan_epoch", 0)):
                 return  # 这帧识别完成时已经退出对局，不再发布旧卡片。
             if getattr(offer, "group_changed", False):
                 self._evaluation_revision += 1
                 self.state.update(offer=None, evaluation=None)
+                self._bump_state()
                 return
             slots = list(offer.slots)
             if prev and prev.get("corrected") and len(prev["slots"]) == len(slots):
@@ -1174,6 +1233,7 @@ class Engine:
                 prev.update(texts=offer.texts, scores=offer.scores, boxes=offer.boxes, at=offer.at,
                             padded=offer.padded, source=offer.source, observation=offer.observation,
                             pending_columns=offer.pending_columns, _scan_context=context)
+                self._bump_state()
                 return
             if prev and len(prev["slots"]) == len(slots):
                 # 新分数尚未算好也先隐藏已换卡列，另外两列继续画原来的完整结果。
@@ -1225,6 +1285,7 @@ class Engine:
                     or offer["slots"] != slots):
                 return None
             self.state.update(offer=offer, evaluation=ev)
+            self._bump_state()
         key = (hid, tuple(slots))
         if key != self._last_eval_log:
             self._last_eval_log = key

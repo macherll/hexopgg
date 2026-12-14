@@ -181,10 +181,13 @@ def redact(text: str, riot_id: str = "") -> str:
 
 
 def _read_recent(folder, limit: int) -> bytes:
-    """最近 limit 字节日志：先取 aramhex.log 结尾，不够再从 aramhex.log.1 结尾补在前面。"""
-    data = _read_tail(folder / "aramhex.log", limit)
+    """最近 limit 字节日志：优先取 hexopgg.log 结尾（兼容旧版 aramhex.log），不够再从 .1 补在前面。"""
+    primary = folder / "hexopgg.log"
+    if not primary.is_file() and (folder / "aramhex.log").is_file():
+        primary = folder / "aramhex.log"
+    data = _read_tail(primary, limit)
     rest = limit - len(data)
-    older = folder / "aramhex.log.1"
+    older = primary.with_name(primary.name + ".1")
     if rest > 4096 and older.is_file():
         try:
             data = _read_tail(older, rest) + data

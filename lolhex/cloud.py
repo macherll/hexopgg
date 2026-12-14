@@ -134,7 +134,7 @@ def set_install_id(value: str | None) -> None:
 
 def headers(**extra) -> dict:
     """软件自己发的请求统一带上版本号，不带匿名编号。"""
-    return {"User-Agent": f"aramhex/{__version__}", **extra}
+    return {"User-Agent": f"hexopgg/{__version__}", **extra}
 
 
 def update_headers(url: str, **extra) -> dict:

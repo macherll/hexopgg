@@ -8,6 +8,7 @@ OP.GG 口径：
 
 from __future__ import annotations
 
+from .data.opgg import TIER_LABELS as _TIER_LABELS, opgg_score as _opgg_score
 from .data.tencent import RARITY_CN
 
 TIER_PP = {"S": 1.5, "A": 0.5, "B": -0.5, "C": -1.5, "D": -2.5}
@@ -24,21 +25,39 @@ HIDDEN_AUGMENTS = {"3176"}
 WEAPON_OF_DESTINY = "3081"
 PBE_DISPLAY_MIN_GAMES = 30
 
-_TIER_LABELS = {0: "OP", 1: "T1", 2: "T2", 3: "T3", 4: "T4", 5: "T5"}
-
-
 def _opgg_tier_label(tier) -> str:
     return _TIER_LABELS.get(tier, "")
 
 
-def _opgg_score(tier: int | None, perf: float | None, pop: float | None) -> float:
-    t = 5 if tier is None else max(0, min(5, int(tier)))
-    base = (5 - t) * 15.0 + 10.0
-    p_val = float(perf) if isinstance(perf, (int, float)) else 75.0
-    pop_val = float(pop) if isinstance(pop, (int, float)) else 0.0
-    perf_bonus = max(0.0, min(9.0, (p_val - 50.0) / 60.0 * 9.0))
-    pop_bonus = max(0.0, min(4.9, pop_val * 0.8))
-    return round(base + perf_bonus + pop_bonus, 2)
+def _hero_combo_hints(store, hero_id: str | None) -> dict[str, dict]:
+    """根据 aramgg 高胜率三海克斯组合，为单张海克斯卡预索引最佳高胜率组合提示。"""
+    if not hero_id or not hasattr(store, "hero_combos"):
+        return {}
+    combos = store.hero_combos(hero_id) or []
+    if not combos:
+        return {}
+    all_augs = store.augments
+    hints: dict[str, dict] = {}
+    for c in combos:
+        win = c.get("win")
+        games = int(c.get("games") or 0)
+        aids = [str(x) for x in (c.get("augments") or []) if x is not None]
+        if len(aids) < 2 or not isinstance(win, (int, float)) or win < 0.52 or games < 30:
+            continue
+        for aid in aids:
+            prev = hints.get(aid)
+            if prev is not None and (prev["win"], prev["games"]) >= (win, games):
+                continue
+            partners = []
+            for other in aids:
+                if other == aid:
+                    continue
+                name = (all_augs.get(other) or {}).get("name")
+                if name:
+                    partners.append(name)
+            if partners:
+                hints[aid] = {"win": round(float(win), 4), "games": games, "partners": partners[:2]}
+    return hints
 
 
 def win_text(row: dict) -> str:
@@ -228,6 +247,7 @@ def _evaluate_opgg(store, hero_id: str | None, slots: list[str | None]) -> dict:
     hero_augs = store.opgg_hero_augments(hero_id) if hero_id else {}
     global_augs = store.opgg_global_augments()
     ranks = opgg_rarity_ranks(hero_augs, store.augments) if hero_augs else {}
+    combo_hints = _hero_combo_hints(store, hero_id)
     opgg_patch = (getattr(store, "opgg_data", None) or {}).get("patch")
 
     results = []
@@ -305,6 +325,10 @@ def _evaluate_opgg(store, hero_id: str | None, slots: list[str | None]) -> dict:
         else:
             r.update(verdict="nodata", basis="new")
             r["reasons"].append(NEW_NOTE)
+        if aid in combo_hints:
+            ch = combo_hints[aid]
+            r["combo_hint"] = ch
+            r["reasons"].append(f"高胜率组合 {ch['win'] * 100:.1f}%（搭 {'+'.join(ch['partners'])}）")
         results.append(r)
 
     scored = [r for r in results if r["score"] is not None]

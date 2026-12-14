@@ -1,4 +1,4 @@
-# 用现成的程序目录出安装版、便携版 ZIP 和 SHA256SUMS.txt，不重新打包程序。
+﻿# 用现成的程序目录出安装版、便携版 ZIP 和 SHA256SUMS.txt，不重新打包程序。
 # build.ps1 打完程序目录后调用它；正式包（官方模块 + 签名清单）在别处打好后也用它出安装包，
 # 这样装进用户电脑的就是签过名的那份目录，一个字节都不改。
 # 用法（PowerShell 7）：pwsh -NoProfile -File packaging/package.ps1 -Dist <程序目录> -Version <版本> [-PythonExe <python>] [-Out <输出目录>] [-InnoCompiler <ISCC.exe>] [-PortableOnly] [-Terms <使用条款>]
@@ -36,10 +36,10 @@ if ($distPath.StartsWith($outPath, [StringComparison]::OrdinalIgnoreCase) -or
     throw '输出目录和程序目录不能重叠'
 }
 if (-not $testBuild) {
-    $opggData = Join-Path $internal 'lolhex\data\opgg_bundled\opgg_data.json'
+    $opggDir = Join-Path $internal 'lolhex\data\opgg_bundled'
     $py = if ($PythonExe) { (Get-Command $PythonExe).Source } else { Join-Path $root '.venv\Scripts\python.exe' }
     if (-not (Test-Path -LiteralPath $py)) { throw "缺少 Python：用 -PythonExe 指定，发版检查要用" }
-    & $py -c "import json, pathlib; from lolhex.data.opgg import validate_dataset; d = json.loads(pathlib.Path(r'$opggData').read_text('utf-8')); validate_dataset(d)"
+    & $py -c "import pathlib; from lolhex.data.opgg import load_dataset; assert load_dataset(pathlib.Path(r'$opggDir')), 'invalid opgg_bundled'"
     if ($LASTEXITCODE) { throw '内置 OP.GG 数据校验没通过，不能出正式安装包' }
 }
 

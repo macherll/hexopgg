@@ -199,9 +199,12 @@ def test_validate_dataset_rejects_incomplete_data():
 
 
 def test_real_bundled_opgg_dataset_loads_and_validates(tmp_path):
-    bundled_file = opgg.BUNDLED_OPGG_DIR / opgg.OPGG_DATA_FILE
-    assert bundled_file.is_file()
-    raw = json.loads(bundled_file.read_text(encoding="utf-8"))
+    gz_file = opgg.BUNDLED_OPGG_DIR / opgg.OPGG_DATA_GZ_FILE
+    meta = opgg.read_meta(opgg.BUNDLED_OPGG_DIR)
+    assert gz_file.is_file() and meta is not None
+    assert gz_file.stat().st_size < 1024 * 1024  # 压缩后应显著小于 1MB
+    raw = opgg.load_dataset(opgg.BUNDLED_OPGG_DIR)
+    assert raw is not None
     opgg.validate_dataset(raw)
     assert len(raw["heroes"]) >= 170
     assert len(raw["global_augments"]) >= 250

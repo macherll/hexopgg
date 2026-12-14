@@ -8,10 +8,13 @@
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import logging
+import os
 import re
-import shutil
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -20,6 +23,7 @@ from pathlib import Path
 
 import requests
 
+from .. import DATA_REPO
 from ..config import atomic_write_text
 from . import http
 from .store import DataStore, _read
@@ -32,8 +36,15 @@ OPGG_BUILD_URL = OPGG_BASE + "/{key}/build"
 
 BUNDLED_OPGG_DIR = Path(__file__).with_name("opgg_bundled")
 OPGG_DATA_FILE = "opgg_data.json"
+OPGG_DATA_GZ_FILE = "opgg_data.json.gz"
+OPGG_META_FILE = "meta.json"
+PREBUILT_BASE = f"https://raw.githubusercontent.com/{DATA_REPO}/main/lolhex/data/opgg_bundled"
 SCHEMA_VERSION = 1
+COMPACT_SCHEMA_VERSION = 2
+SUPPORTED_SCHEMA_VERSIONS = (SCHEMA_VERSION, COMPACT_SCHEMA_VERSION)
 SYNC_EVERY_S = 12 * 3600
+_FAIL_RETRY_S = 600.0  # 同步失败后的短退避（10 分钟），避免偶发网络抖动导致 12 小时内不再重试
+_MIN_UNNAMED_POP = 0.05  # 压缩存储时过滤 pop < 0.05% 的废旧无名海克斯条目
 
 RARITY_MAP = {1: "silver", 4: "gold", 8: "prismatic"}
 TIER_LABELS = {0: "OP", 1: "T1", 2: "T2", 3: "T3", 4: "T4", 5: "T5"}
@@ -81,12 +92,17 @@ def _extract_patch(html: str) -> str:
 
 
 def _parse_json_at(text: str, start_marker: str):
-    idx = text.find(start_marker)
-    if idx == -1:
-        return None
     dec = json.JSONDecoder()
-    obj, _ = dec.raw_decode(text[idx:])
-    return obj
+    pos = 0
+    while True:
+        idx = text.find(start_marker, pos)
+        if idx == -1:
+            return None
+        try:
+            obj, _ = dec.raw_decode(text[idx:])
+            return obj
+        except ValueError:
+            pos = idx + len(start_marker)
 
 
 def parse_modes_page(html: str) -> dict:
@@ -226,10 +242,6 @@ def parse_hero_build_page(html: str) -> dict:
                 kind = m.group(1)
                 end = markers[i + 1].start() if i + 1 < len(markers) else len(chunk)
                 seg = chunk[m.start():end]
-                if kind == "core_items":
-                    # Builds Table chunk 88 末尾可能只有 core_items_0，后面行在独立 chunk；
-                    # 同一 chunk 内同时有 starter/boots 时需在 Builds Table 处正确切片
-                    pass
                 ids = _item_ids_in(seg)
                 if not ids:
                     continue
@@ -266,6 +278,18 @@ def _make_session() -> requests.Session:
     return s
 
 
+def _retry_after_seconds(resp: requests.Response, default: float) -> float:
+    raw = (resp.headers.get("Retry-After") or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return min(val, 30.0)
+        except ValueError:
+            pass
+    return default
+
+
 def _fetch_html(session: requests.Session, url: str, *, timeout: float = 20, retries: int = 2) -> str:
     last: Exception | None = None
     for attempt in range(retries + 1):
@@ -276,9 +300,13 @@ def _fetch_html(session: requests.Session, url: str, *, timeout: float = 20, ret
             last = http.FetchError(f"HTTP {r.status_code} {url}")
             if r.status_code in (403, 404):
                 break
+            if r.status_code == 429:
+                time.sleep(_retry_after_seconds(r, 1.5 * (2 ** attempt)))
+                continue
         except requests.RequestException as e:
             last = e
-        time.sleep(0.5 * (attempt + 1))
+        if attempt < retries:
+            time.sleep(0.5 * (attempt + 1))
     raise http.FetchError(str(last))
 
 
@@ -292,8 +320,8 @@ def fetch_full_dataset(
     cancel=None,
 ) -> dict:
     """并发抓取 OP.GG 全部海克斯大乱斗英雄的海克斯梯队/表现分/选取率与出装，并可选附带补充数据。"""
-    session = _make_session()
-    modes_html = _fetch_html(session, OPGG_BASE, timeout=timeout)
+    with _make_session() as session:
+        modes_html = _fetch_html(session, OPGG_BASE, timeout=timeout)
     base = parse_modes_page(modes_html)
     heroes = base["heroes"]
     augment_meta = dict(base["augment_meta"])
@@ -317,12 +345,15 @@ def fetch_full_dataset(
             progress(min(cur, total_tasks), total_tasks)
 
     tls = threading.local()
+    created_sessions: list[requests.Session] = []
 
     def thread_session() -> requests.Session:
         s = getattr(tls, "session", None)
         if s is None:
             s = _make_session()
             tls.session = s
+            with lock:
+                created_sessions.append(s)
         return s
 
     def fetch_hero(hid: str, key: str) -> None:
@@ -353,14 +384,21 @@ def fetch_full_dataset(
                 step_done()
 
     failed: list[str] = []
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(fetch_hero, hid, h["key"]): hid for hid, h in heroes.items() if h.get("key")}
-        for fut in as_completed(futures):
-            hid = futures[fut]
+    try:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = {pool.submit(fetch_hero, hid, h["key"]): hid for hid, h in heroes.items() if h.get("key")}
+            for fut in as_completed(futures):
+                hid = futures[fut]
+                try:
+                    fut.result()
+                except Exception as e:
+                    failed.append(f"{hid}:{e}")
+    finally:
+        for s in created_sessions:
             try:
-                fut.result()
-            except Exception as e:
-                failed.append(f"{hid}:{e}")
+                s.close()
+            except Exception:
+                pass
 
     if len(hero_augments) < max(1, int(len(heroes) * 0.8)):
         raise http.FetchError(f"OP.GG 抓取成功英雄过少（{len(hero_augments)}/{len(heroes)}），已放弃覆盖：{'; '.join(failed[:3])}")
@@ -404,7 +442,7 @@ def fetch_full_dataset(
 
 
 def validate_dataset(data: dict) -> dict:
-    if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
+    if not isinstance(data, dict) or data.get("schema_version") not in SUPPORTED_SCHEMA_VERSIONS:
         raise ValueError("OP.GG 数据格式版本不支持")
     if data.get("source") != "opgg":
         raise ValueError("OP.GG 数据来源标记不对")
@@ -417,6 +455,173 @@ def validate_dataset(data: dict) -> dict:
     return data
 
 
+def _compact_aug_row(row: dict | list) -> list | None:
+    if isinstance(row, list):
+        return row
+    if not isinstance(row, dict):
+        return None
+    named = bool(row.get("named", True))
+    pop = round(float(row.get("pop") or 0.0), 2)
+    if not named and pop < _MIN_UNNAMED_POP:
+        return None
+    tier = int(row["tier"]) if isinstance(row.get("tier"), (int, float)) else 5
+    perf = round(float(row.get("perf") or 0.0), 2)
+    order = int(row.get("order") or 0)
+    if named:
+        return [tier, perf, pop, order]
+    return [tier, perf, pop, order, 0]
+
+
+def _expand_aug_row(row: dict | list, rarity: str | None = None) -> dict:
+    if isinstance(row, dict):
+        if rarity and not row.get("rarity"):
+            return {**row, "rarity": rarity}
+        return row
+    if isinstance(row, list) and len(row) >= 4:
+        named = not (len(row) >= 5 and not row[4])
+        out = {
+            "tier": int(row[0]),
+            "perf": float(row[1]),
+            "pop": float(row[2]),
+            "order": int(row[3]),
+            "named": named,
+        }
+        if rarity:
+            out["rarity"] = rarity
+        return out
+    return {"tier": 5, "perf": 0.0, "pop": 0.0, "order": 9999, "named": False}
+
+
+def compact_dataset(data: dict) -> dict:
+    """将 OP.GG 数据集转为紧凑 v2 结构：数组编码海克斯行、去掉重复 rarity 与废旧无名条目。"""
+    validate_dataset(data)
+    aug_meta = {aid: dict(m) for aid, m in (data.get("augments") or {}).items() if isinstance(m, dict)}
+    global_compact: dict[str, list] = {}
+    for aid, row in (data.get("global_augments") or {}).items():
+        c = _compact_aug_row(row)
+        if c is not None:
+            global_compact[str(aid)] = c
+
+    hero_compact: dict[str, dict[str, list]] = {}
+    for hid, augs in (data.get("hero_augments") or {}).items():
+        if not isinstance(augs, dict):
+            continue
+        out_h: dict[str, list] = {}
+        for aid, row in augs.items():
+            said = str(aid)
+            if isinstance(row, dict) and row.get("rarity") and said in aug_meta and not aug_meta[said].get("rarity"):
+                aug_meta[said]["rarity"] = row["rarity"]
+            c = _compact_aug_row(row)
+            if c is not None:
+                out_h[said] = c
+        if out_h:
+            hero_compact[str(hid)] = out_h
+
+    out = {
+        "schema_version": COMPACT_SCHEMA_VERSION,
+        "compact": True,
+        "source": data.get("source", "opgg"),
+        "patch": data.get("patch") or "",
+        "fetched_at": data.get("fetched_at") or "",
+        "fetched_ts": int(data.get("fetched_ts") or 0),
+        "heroes": data.get("heroes") or {},
+        "augments": aug_meta,
+        "global_augments": global_compact,
+        "hero_augments": hero_compact,
+        "hero_builds": data.get("hero_builds") or {},
+    }
+    if data.get("extras"):
+        out["extras"] = data["extras"]
+    return out
+
+
+def expand_dataset(data: dict) -> dict:
+    """将紧凑 v2 数据集还原为标准 dict 结构，保持所有下游接口完全兼容。"""
+    if not isinstance(data, dict):
+        return data
+    if data.get("schema_version") != COMPACT_SCHEMA_VERSION and not data.get("compact"):
+        return data
+    aug_meta = data.get("augments") or {}
+    rarity_by_id = {
+        str(aid): m.get("rarity")
+        for aid, m in aug_meta.items()
+        if isinstance(m, dict) and m.get("rarity") not in (None, "", "unknown")
+    }
+    global_exp = {
+        str(aid): _expand_aug_row(row)
+        for aid, row in (data.get("global_augments") or {}).items()
+    }
+    hero_exp = {
+        str(hid): {
+            str(aid): _expand_aug_row(row, rarity_by_id.get(str(aid)))
+            for aid, row in (augs or {}).items()
+        }
+        for hid, augs in (data.get("hero_augments") or {}).items()
+        if isinstance(augs, dict)
+    }
+    out = dict(data)
+    out["global_augments"] = global_exp
+    out["hero_augments"] = hero_exp
+    out.pop("compact", None)
+    return out
+
+
+def _atomic_write_bytes(path: Path, payload: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=path.parent, prefix=path.name + ".", suffix=".tmp", delete=False
+        ) as stream:
+            temp = Path(stream.name)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        if temp is not None:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def save_dataset(folder: Path, data: dict, *, write_plain: bool = False) -> dict:
+    """将 OP.GG 数据集压缩保存为 opgg_data.json.gz + meta.json，返回 meta 字典。"""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    compact = compact_dataset(data)
+    raw_bytes = json.dumps(compact, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    gz_bytes = gzip.compress(raw_bytes, compresslevel=6, mtime=0)
+    sha = hashlib.sha256(gz_bytes).hexdigest()
+    _atomic_write_bytes(folder / OPGG_DATA_GZ_FILE, gz_bytes)
+    meta = {
+        "schema_version": COMPACT_SCHEMA_VERSION,
+        "source": "opgg",
+        "file": OPGG_DATA_GZ_FILE,
+        "patch": compact.get("patch") or "",
+        "fetched_at": compact.get("fetched_at") or "",
+        "fetched_ts": int(compact.get("fetched_ts") or 0),
+        "heroes": len(compact.get("heroes") or {}),
+        "sha256": sha,
+        "size": len(gz_bytes),
+    }
+    atomic_write_text(folder / OPGG_META_FILE, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+    if write_plain:
+        atomic_write_text(folder / OPGG_DATA_FILE, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+    return meta
+
+
+def read_meta(folder: Path) -> dict | None:
+    """快速读取轻量 meta.json（约 200 字节），避免启动时同时解析两份完整数据集。"""
+    d = _read(Path(folder) / OPGG_META_FILE)
+    if not isinstance(d, dict) or d.get("source") != "opgg":
+        return None
+    if not d.get("patch") and not d.get("fetched_ts"):
+        return None
+    return d
+
+
 def _patch_tuple(patch: str | None) -> tuple[int, ...]:
     parts = [p for p in str(patch or "").split(".") if p.isdigit()]
     return tuple(int(p) for p in parts[:3])
@@ -427,14 +632,109 @@ def _dataset_sort_key(data: dict) -> tuple:
 
 
 def _load_valid(path: Path) -> dict | None:
-    d = _read(path)
-    if not d:
+    path = Path(path)
+    if not path.is_file():
         return None
     try:
-        return validate_dataset(d)
+        if path.name.endswith(".gz"):
+            raw = gzip.decompress(path.read_bytes()).decode("utf-8")
+            d = json.loads(raw)
+        else:
+            d = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, gzip.BadGzipFile) as e:
+        log.warning("OP.GG 数据 %s 读取失败：%s", path, e)
+        return None
+    if not isinstance(d, dict):
+        return None
+    try:
+        validate_dataset(d)
+        return expand_dataset(d)
     except ValueError as e:
         log.warning("OP.GG 数据 %s 校验失败：%s", path, e)
         return None
+
+
+def load_dataset(folder_or_file: Path) -> dict | None:
+    """从目录（优先 .json.gz，兼容旧版 .json）或指定文件加载并校验 OP.GG 数据集。"""
+    p = Path(folder_or_file)
+    if p.is_file():
+        return _load_valid(p)
+    if p.is_dir():
+        for name in (OPGG_DATA_GZ_FILE, OPGG_DATA_FILE):
+            ds = _load_valid(p / name)
+            if ds is not None:
+                return ds
+    return None
+
+
+def fetch_prebuilt_dataset(
+    base_url: str = PREBUILT_BASE,
+    *,
+    local_key: tuple | None = None,
+    timeout: float = 15,
+    progress=None,
+    cancel=None,
+) -> tuple[dict | None, str]:
+    """优先从 GitHub 预构建产物拉取压缩版 OP.GG 数据包（仅 1~2 次轻量请求，~300KB）。
+
+    返回 (dataset, "updated") 或 (None, "up_to_date")；网络不通、无 meta 或校验失败抛 http.FetchError。
+    """
+    base = base_url.rstrip("/")
+    meta_url = f"{base}/{OPGG_META_FILE}"
+    with _make_session() as session:
+        session.headers["Accept"] = "application/json,*/*;q=0.8"
+        try:
+            mr = session.get(meta_url, timeout=min(timeout, 10))
+            if mr.status_code != 200:
+                raise http.FetchError(f"预构建元信息 HTTP {mr.status_code}")
+            meta = mr.json()
+        except (requests.RequestException, ValueError) as e:
+            raise http.FetchError(f"预构建元信息读取失败：{e}") from e
+
+        if not isinstance(meta, dict) or meta.get("source") != "opgg":
+            raise http.FetchError("预构建元信息格式不对")
+        if local_key is not None and _dataset_sort_key(meta) <= local_key:
+            return None, "up_to_date"
+        if cancel and cancel():
+            return None, "cancelled"
+
+        data_file = str(meta.get("file") or OPGG_DATA_GZ_FILE).lstrip("/")
+        if "/" in data_file or "\\" in data_file or not data_file.endswith((".json.gz", ".json")):
+            raise http.FetchError("预构建文件名不合法")
+        data_url = f"{base}/{data_file}"
+        expected_sha = str(meta.get("sha256") or "").lower()
+        total = int(meta.get("size") or 0)
+        done = 0
+        chunks: list[bytes] = []
+        try:
+            with session.get(data_url, timeout=timeout, stream=True) as dr:
+                if dr.status_code != 200:
+                    raise http.FetchError(f"预构建数据包 HTTP {dr.status_code}")
+                total = int(dr.headers.get("Content-Length") or total or 0)
+                if progress:
+                    progress(0, max(1, total))
+                for chunk in dr.iter_content(64 * 1024):
+                    if cancel and cancel():
+                        return None, "cancelled"
+                    if not chunk:
+                        continue
+                    chunks.append(chunk)
+                    done += len(chunk)
+                    if progress:
+                        progress(done, max(done, total, 1))
+        except requests.RequestException as e:
+            raise http.FetchError(f"预构建数据包下载失败：{e}") from e
+
+    blob = b"".join(chunks)
+    if expected_sha and hashlib.sha256(blob).hexdigest().lower() != expected_sha:
+        raise http.FetchError("预构建数据包 SHA-256 校验失败")
+    try:
+        raw = gzip.decompress(blob).decode("utf-8") if data_file.endswith(".gz") else blob.decode("utf-8")
+        data = json.loads(raw)
+        validate_dataset(data)
+        return expand_dataset(data), "updated"
+    except (ValueError, gzip.BadGzipFile) as e:
+        raise http.FetchError(f"预构建数据包解析失败：{e}") from e
 
 
 def opgg_score(tier: int | None, perf: float | None, pop: float | None) -> float:
@@ -461,12 +761,15 @@ class OpggStore(DataStore):
         bundled: Path | None = None,
         check_updates: bool = True,
         sync_hours: float = 12.0,
+        prebuilt_base: str | None = None,
     ):
         super().__init__(root, refresh_hours, managed=False)
         self.bundled = Path(bundled or BUNDLED_OPGG_DIR)
         self.opgg_dir = self.root / "opgg"
         self.check_updates = check_updates
         self.sync_every_s = sync_hours * 3600
+        # 生产默认启用 GitHub 预构建压缩包加速同步；测试传入自定义 bundled 目录时默认关闭以免误连外网
+        self.prebuilt_base = PREBUILT_BASE if (prebuilt_base is None and bundled is None) else (prebuilt_base or None)
         self.hold = lambda: False
         self.activation_guard = lambda: self._lock
         self.opgg_data: dict | None = None
@@ -474,25 +777,44 @@ class OpggStore(DataStore):
         self.data_updated_at: float | None = None
         self.sync_error: str | None = None
         self.sync_progress: dict | None = None
+        self.last_sync_status: str | None = None
         self.data_note: dict | None = None
         self.data_offer: dict | None = None
         self._last_sync = 0.0
+        self._last_fail = 0.0
         self._sync_lock = threading.Lock()
         self.reload_dataset()
 
     def reload_dataset(self) -> bool:
-        bundled_d = _load_valid(self.bundled / OPGG_DATA_FILE)
-        cached_d = _load_valid(self.opgg_dir / OPGG_DATA_FILE)
+        b_meta = read_meta(self.bundled)
+        c_meta = read_meta(self.opgg_dir)
         chosen, origin = None, None
-        if cached_d and bundled_d:
-            if _dataset_sort_key(cached_d) >= _dataset_sort_key(bundled_d):
-                chosen, origin = cached_d, "downloaded"
+        # 若双方都有轻量 meta.json，仅按元信息选出较新的一份再解压，避免启动时解析两份全量 JSON
+        if b_meta and c_meta:
+            if _dataset_sort_key(c_meta) >= _dataset_sort_key(b_meta):
+                chosen = load_dataset(self.opgg_dir)
+                origin = "downloaded" if chosen else None
+                if chosen is None:
+                    chosen = load_dataset(self.bundled)
+                    origin = "bundled" if chosen else None
             else:
+                chosen = load_dataset(self.bundled)
+                origin = "bundled" if chosen else None
+                if chosen is None:
+                    chosen = load_dataset(self.opgg_dir)
+                    origin = "downloaded" if chosen else None
+        else:
+            bundled_d = load_dataset(self.bundled)
+            cached_d = load_dataset(self.opgg_dir)
+            if cached_d and bundled_d:
+                if _dataset_sort_key(cached_d) >= _dataset_sort_key(bundled_d):
+                    chosen, origin = cached_d, "downloaded"
+                else:
+                    chosen, origin = bundled_d, "bundled"
+            elif cached_d:
+                chosen, origin = cached_d, "downloaded"
+            elif bundled_d:
                 chosen, origin = bundled_d, "bundled"
-        elif cached_d:
-            chosen, origin = cached_d, "downloaded"
-        elif bundled_d:
-            chosen, origin = bundled_d, "bundled"
         if self.hold():
             return False
         with self.activation_guard():
@@ -701,63 +1023,120 @@ class OpggStore(DataStore):
     def check_remote_patch(self, timeout: float = 10) -> str | None:
         """只请求一次 OP.GG 总榜页检查当前版本，避免无新版本时全量重抓。"""
         try:
-            html = _fetch_html(_make_session(), OPGG_BASE, timeout=timeout, retries=1)
+            with _make_session() as s:
+                html = _fetch_html(s, OPGG_BASE, timeout=timeout, retries=1)
             return _extract_patch(html) or None
         except Exception as e:
             log.debug("检查 OP.GG 版本失败：%s", e)
             return None
 
     def sync_data(self, force: bool = False, manual: bool = False) -> bool:
-        """从 OP.GG（及补充多流派数据源）实时抓取全英雄海克斯与出装，写入本地缓存并热切换。"""
+        """同步 OP.GG（及补充多流派）全英雄数据：优先拉取预构建压缩包，必要时回退直连抓取。"""
         if self.hold():
+            self.last_sync_status = "held"
             return False
         if not self._sync_lock.acquire(blocking=False):
+            self.last_sync_status = "busy"
             return False
         try:
-            if not force and time.time() - self._last_sync < self.sync_every_s:
-                return False
-            self._last_sync = time.time()
-            if not self.check_updates and not manual:
-                return False
-            if not force and not self._stale_opgg():
-                remote_patch = self.check_remote_patch()
-                local_patch = (self.opgg_data or {}).get("patch")
-                if not remote_patch or remote_patch == local_patch:
+            now = time.time()
+            if not force:
+                if now - self._last_sync < self.sync_every_s:
+                    self.last_sync_status = "skipped"
                     return False
-            self.sync_error = None
-            self.sync_progress = {"done": 0, "total": 1}
-            try:
-                data = fetch_full_dataset(
-                    include_builds=True,
-                    include_extras=True,
-                    progress=lambda d, t: setattr(self, "sync_progress", {"done": d, "total": t}),
-                    cancel=self.hold,
-                )
-            except Exception as e:
-                self.sync_error = str(e)[:240]
-                log.warning("同步 OP.GG 数据失败：%s", e)
+                if self._last_fail and now - self._last_fail < _FAIL_RETRY_S:
+                    self.last_sync_status = "skipped"
+                    return False
+            if not self.check_updates and not manual:
+                self.last_sync_status = "skipped"
                 return False
-            finally:
-                self.sync_progress = None
+
+            data: dict | None = None
+            local_key = _dataset_sort_key(self.opgg_data) if self.opgg_data else None
+            self.sync_error = None
+
+            # 1) 优先尝试轻量预构建压缩包（1~2 次请求，~300KB，避免每台客户端直爬 600 个网页）
+            if self.prebuilt_base:
+                try:
+                    self.sync_progress = {"done": 0, "total": 1, "unit": "bytes"}
+                    pre_data, pre_state = fetch_prebuilt_dataset(
+                        self.prebuilt_base,
+                        local_key=local_key,
+                        progress=lambda d, t: setattr(self, "sync_progress", {"done": d, "total": t, "unit": "bytes"}),
+                        cancel=self.hold,
+                    )
+                    if pre_state == "cancelled":
+                        self.last_sync_status = "held"
+                        return False
+                    if pre_data is not None:
+                        data = pre_data
+                    elif pre_state == "up_to_date" and not force:
+                        self._last_sync = time.time()
+                        self._last_fail = 0.0
+                        self.last_sync_status = "up_to_date"
+                        return False
+                except Exception as e:
+                    log.info("预构建 OP.GG 数据包拉取跳过，改走直连抓取：%s", e)
+                finally:
+                    self.sync_progress = None
+
+            # 2) 预构建未命中或用户强制直连刷新时，走 OP.GG 实时抓取兜底
+            if data is None:
+                if not force and not self._stale_opgg():
+                    remote_patch = self.check_remote_patch()
+                    local_patch = (self.opgg_data or {}).get("patch")
+                    if not remote_patch or remote_patch == local_patch:
+                        self._last_sync = time.time()
+                        self._last_fail = 0.0
+                        self.last_sync_status = "up_to_date"
+                        return False
+                self.sync_progress = {"done": 0, "total": 1, "unit": "count"}
+                try:
+                    data = fetch_full_dataset(
+                        include_builds=True,
+                        include_extras=True,
+                        progress=lambda d, t: setattr(self, "sync_progress", {"done": d, "total": t, "unit": "count"}),
+                        cancel=self.hold,
+                    )
+                except Exception as e:
+                    self.sync_error = str(e)[:240]
+                    self._last_fail = time.time()
+                    self.last_sync_status = "error"
+                    log.warning("同步 OP.GG 数据失败：%s", e)
+                    return False
+                finally:
+                    self.sync_progress = None
+
             if self.hold():
+                self.last_sync_status = "held"
                 return False
             validate_dataset(data)
-            target = self.opgg_dir / OPGG_DATA_FILE
-            atomic_write_text(target, json.dumps(data, ensure_ascii=False))
+            save_dataset(self.opgg_dir, data)
+            # 清理旧版未压缩缓存，避免占用多余磁盘
+            legacy = self.opgg_dir / OPGG_DATA_FILE
+            if legacy.is_file():
+                try:
+                    legacy.unlink()
+                except OSError:
+                    pass
             changed = self.reload_dataset()
-            self.data_updated_at = time.time()
+            self._last_sync = time.time()
+            self._last_fail = 0.0
+            self.data_updated_at = self._last_sync
             self.data_offer = None
+            self.last_sync_status = "updated"
             self.data_note = {
                 "id": str(data.get("fetched_ts")),
                 "text": f"OP.GG 数据已更新：{data.get('patch') or '?'} 版本（{len(data['heroes'])} 英雄）",
             }
-            return changed or True
+            return bool(changed)
         finally:
             self._sync_lock.release()
 
     def refresh(self, force: bool = False) -> None:
-        # 静态资源仍可在需要时补充（有 static_bundled.json 兜底），主更新走 OP.GG
-        super().refresh(force)
+        # 已有可用静态字典（static_bundled.json 或缓存）时不再高频直连腾讯/CDragon，仅在缺失或强制时兜底
+        if force or not self.static or not self.static.get("heroes") or not self.static.get("augments"):
+            super().refresh(force)
         self.sync_data(force)
 
     def status(self) -> dict:
@@ -781,6 +1160,7 @@ class OpggStore(DataStore):
             band_effective=None,
             data_updated_at=self.data_updated_at,
             sync_error=self.sync_error,
+            sync_status=self.last_sync_status,
             data_progress=self.sync_progress,
             data_note=self.data_note,
             data_offer=self.data_offer,
