@@ -44,7 +44,7 @@
 仓库已包含完整 GitHub Actions 工作流（位于 `.github/workflows/`）：
 - **`ci.yml`**：每次 `push` / `pull_request` 在 Windows 环境校验内置 OP.GG 数据并运行单元测试。
 - **`release.yml`**：推送版本标签（如 `git tag v1.0.0 && git push --tags`）或在 Actions 页面手动触发 `workflow_dispatch`，自动从 OP.GG 抓取最新版本全量数据、运行测试、调用 PyInstaller + Inno Setup 打包 `HexOPGG-Setup-*.exe` 与 `HexOPGG-Portable-*.zip`，并自动发布到 GitHub Release（附带 `SHA256SUMS.txt`）。
-- **`update-opgg-data.yml`**：支持手动或每周定时自动更新仓库内置的 `lolhex/data/opgg_bundled/opgg_data.json`。
+- **`update-opgg-data.yml`**：支持手动或每日定时检查新版本，自动更新仓库内置的 `lolhex/data/opgg_bundled/opgg_data.json.gz` 与 `meta.json`。
 
 ## 数据说明与开源许可
 

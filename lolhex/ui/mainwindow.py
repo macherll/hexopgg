@@ -50,6 +50,11 @@ def app_icon() -> QIcon:
     return QIcon(pm)
 
 
+def _engine_snapshot(engine) -> dict:
+    fn = getattr(engine, "snapshot_cached", engine.snapshot)
+    return fn()
+
+
 def _pct(x) -> str:
     return "—" if x is None else f"{x * 100:.1f}%"
 
@@ -764,11 +769,11 @@ class MainWindow(QMainWindow):
             webbrowser.open(p["url"])
 
     def _in_game(self) -> bool:
-        return self.engine.snapshot().get("phase") == "ingame"
+        return _engine_snapshot(self.engine).get("phase") == "ingame"
 
     def _busy(self) -> bool:
         """对局中或正在选英雄：这时不弹窗（会抢游戏或客户端的焦点）。"""
-        snap = self.engine.snapshot()
+        snap = _engine_snapshot(self.engine)
         return snap.get("phase") == "ingame" or bool(snap.get("champ_select"))
 
     def _modal_open(self) -> bool:
@@ -791,7 +796,7 @@ class MainWindow(QMainWindow):
         if self._deferred_toast:
             text, self._deferred_toast = self._deferred_toast, None
             self._toast(text)
-        dd = self.engine.snapshot().get("data") or {}
+        dd = _engine_snapshot(self.engine).get("data") or {}
         note = dd.get("data_note")
         if note and note.get("id") != self._shown_note:
             self._shown_note = note["id"]
@@ -1269,15 +1274,23 @@ class MainWindow(QMainWindow):
         instructions = ("请下载便携版，解压到新目录；退出旧助手后，将旧目录的 userdata 文件夹复制到新目录以保留设置。"
                         if is_portable() else "请下载新版本，直接覆盖安装，设置会保留。")
         box = QMessageBox(QMessageBox.Information, "更新", f"{reason}\n{instructions}", parent=self)
-        b_pan = box.addButton("网盘下载", QMessageBox.AcceptRole)
-        b_site = box.addButton("官网下载", QMessageBox.ActionRole)
-        box.addButton("取消", QMessageBox.RejectRole)
-        box.setDefaultButton(b_pan)
-        box.exec()
-        if box.clickedButton() is b_pan:
-            webbrowser.open(pan or update.download_page())
-        elif box.clickedButton() is b_site:
-            webbrowser.open(update.download_page())
+        if pan or official.available():
+            b_pan = box.addButton("网盘下载", QMessageBox.AcceptRole)
+            b_site = box.addButton("官网下载" if official.available() else "GitHub Releases", QMessageBox.ActionRole)
+            box.addButton("取消", QMessageBox.RejectRole)
+            box.setDefaultButton(b_pan)
+            box.exec()
+            if box.clickedButton() is b_pan:
+                webbrowser.open(pan or update.download_page())
+            elif box.clickedButton() is b_site:
+                webbrowser.open(update.download_page())
+        else:
+            b_gh = box.addButton("前往 GitHub Releases", QMessageBox.AcceptRole)
+            box.addButton("取消", QMessageBox.RejectRole)
+            box.setDefaultButton(b_gh)
+            box.exec()
+            if box.clickedButton() is b_gh:
+                webbrowser.open((self._update_info or {}).get("page") or update.download_page())
 
     def _install(self, path: str):
         show_progress(self.update_progress, "下载完成，正在启动安装程序…", 1, 1)
@@ -1329,7 +1342,7 @@ class MainWindow(QMainWindow):
     def refresh(self):
         if not self.isVisible():
             return
-        snap = self.engine.snapshot()
+        snap = _engine_snapshot(self.engine)
         self._ensure_completer()
         dd = snap.get("data", {})
         v = snap.get("vision", {})
@@ -1456,7 +1469,9 @@ class MainWindow(QMainWindow):
                 lab.setText("<span style='color:#777'>识别中…</span>")
                 continue
             v, col = VERDICT_CN.get(r["verdict"], VERDICT_CN["unknown"])
-            if r["verdict"] == "best" and r.get("sample_warning"):
+            if r["verdict"] == "best" and r.get("weak_best"):
+                v, col = "相对较好 · 建议刷新", "#d68a1a"
+            elif r["verdict"] == "best" and r.get("sample_warning"):
                 v = "相对较好，仅供参考"
             lines = [f"<b style='color:{col}'>{v}</b>", f"<b>{r.get('name') or '未识别'}</b>"]
             is_opgg_slot = str(r.get("basis") or "").startswith("opgg")
@@ -1580,7 +1595,7 @@ class Tray(QSystemTrayIcon):
         self.window.sync_autostart()
 
     def _tooltip(self):
-        s = self.engine.snapshot()
+        s = _engine_snapshot(self.engine)
         h = s.get("hero")
         self.setToolTip(f"HexOPGG 海克斯大乱斗助手 v{__version__}\n" + PHASE_CN.get(s.get("phase"), "") +
                         (f"\n英雄：{h['name']}" if h else ""))

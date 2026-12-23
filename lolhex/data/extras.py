@@ -54,24 +54,11 @@ def unwrap_icon_url(raw: str | None) -> str:
 
 
 def _make_session() -> requests.Session:
-    s = requests.Session()
-    s.headers.update({
-        "User-Agent": http.UA,
-        "Accept": "application/json",
-    })
-    return s
+    return http.make_session("application/json")
 
 
 def _retry_after_seconds(resp: requests.Response, default: float) -> float:
-    raw = (resp.headers.get("Retry-After") or "").strip()
-    if raw:
-        try:
-            val = float(raw)
-            if val > 0:
-                return min(val, 30.0)
-        except ValueError:
-            pass
-    return default
+    return http.retry_after_seconds(resp, default)
 
 
 def _get_json(session: requests.Session, url: str, *, timeout: float = 15, retries: int = 2):
@@ -270,52 +257,40 @@ def fetch_extras(
         if progress:
             progress(cur, total_tasks)
 
-    tls = threading.local()
-    created_sessions: list[requests.Session] = []
+    with http.ThreadSessionPool(_make_session) as sessions:
+        def fetch_one_hero(hid: str) -> None:
+            if cancel and cancel():
+                return
+            try:
+                payload = _get_json(sessions.get(), CHAMPION_URL.format(hid=hid), timeout=timeout, retries=1)
+                its, cmbs = parse_champion_detail(payload)
+                with lock:
+                    if its:
+                        hero_items[str(hid)] = its
+                    if cmbs:
+                        hero_combos[str(hid)] = cmbs
+            except Exception as e:
+                log.debug("aramgg 英雄补充数据跳过 %s: %s", hid, e)
+            finally:
+                step_done()
 
-    def thread_session() -> requests.Session:
-        s = getattr(tls, "session", None)
-        if s is None:
-            s = _make_session()
-            tls.session = s
+        def fetch_one_guide(art: dict) -> None:
+            if cancel and cancel():
+                return
+            try:
+                detail = _get_json(sessions.get(), GUIDE_DETAIL_URL.format(slug=art["slug"]), timeout=timeout, retries=1)
+            except Exception as e:
+                log.debug("hhaef 攻略详情跳过 %s: %s", art["slug"], e)
+                detail = None
+            finally:
+                step_done()
+            card = parse_guide_detail(art, detail)
+            if not card["title"]:
+                return
             with lock:
-                created_sessions.append(s)
-        return s
+                for hid in art.get("target_heroes") or []:
+                    hero_guides.setdefault(str(hid), []).append(card)
 
-    def fetch_one_hero(hid: str) -> None:
-        if cancel and cancel():
-            return
-        try:
-            payload = _get_json(thread_session(), CHAMPION_URL.format(hid=hid), timeout=timeout, retries=1)
-            its, cmbs = parse_champion_detail(payload)
-            with lock:
-                if its:
-                    hero_items[str(hid)] = its
-                if cmbs:
-                    hero_combos[str(hid)] = cmbs
-        except Exception as e:
-            log.debug("aramgg 英雄补充数据跳过 %s: %s", hid, e)
-        finally:
-            step_done()
-
-    def fetch_one_guide(art: dict) -> None:
-        if cancel and cancel():
-            return
-        try:
-            detail = _get_json(thread_session(), GUIDE_DETAIL_URL.format(slug=art["slug"]), timeout=timeout, retries=1)
-        except Exception as e:
-            log.debug("hhaef 攻略详情跳过 %s: %s", art["slug"], e)
-            detail = None
-        finally:
-            step_done()
-        card = parse_guide_detail(art, detail)
-        if not card["title"]:
-            return
-        with lock:
-            for hid in art.get("target_heroes") or []:
-                hero_guides.setdefault(str(hid), []).append(card)
-
-    try:
         with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 8))) as pool:
             futs = [pool.submit(fetch_one_hero, str(hid)) for hid in hero_ids]
             futs += [pool.submit(fetch_one_guide, art) for art in focused_guides]
@@ -324,12 +299,6 @@ def fetch_extras(
                     fut.result()
                 except Exception as e:
                     log.debug("补充数据抓取异常：%s", e)
-    finally:
-        for s in created_sessions:
-            try:
-                s.close()
-            except Exception:
-                pass
 
     for rows in hero_guides.values():
         rows.sort(key=lambda r: r.get("date") or "", reverse=True)

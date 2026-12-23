@@ -219,12 +219,14 @@ class Engine:
         return s
 
     def snapshot_cached(self) -> dict:
-        """供高频浮窗轮询（250ms）使用的只读快照：状态与数据未变化时复用上次拷贝，避免每帧 deepcopy。"""
+        """供高频浮窗与主界面轮询使用的只读快照：状态与数据未变化时复用上次拷贝，避免每帧 deepcopy。"""
         st = self.store
+        dp = getattr(st, "sync_progress", None)
+        dp_key = (dp.get("done"), dp.get("total"), dp.get("unit")) if isinstance(dp, dict) else dp
         data_key = (
             id(getattr(st, "opgg_data", None)),
             id(getattr(st, "dataset", None)),
-            getattr(st, "sync_progress", None),
+            dp_key,
             getattr(st, "sync_error", None),
             getattr(st, "last_error", None),
             getattr(st, "data_updated_at", None),
@@ -415,7 +417,7 @@ class Engine:
 
     def _load_icons(self, download: bool = True) -> None:
         from .vision.champselect import Memo
-        from .vision.portraits import IconBank, client_icons, ensure_icons
+        from .vision.portraits import IconBank, client_icons, ensure_icons, release_hero_icons
         folder = self.home / "data" / "icons"
         heroes = self.store.heroes
         if not heroes:
@@ -427,6 +429,7 @@ class Engine:
             if len(bank):
                 self._icon_bank = bank
                 self._cs_memo = Memo()  # 头像库变了，缓存的识别结果作废
+                release_hero_icons()
                 log.info("英雄头像库：%d 个", len(bank))
 
     def hero_brief(self, hid: str) -> dict:

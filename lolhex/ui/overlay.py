@@ -311,7 +311,10 @@ class BadgeLayer(_Layer):
             since = unread[i] if i < len(unread) and not r.get("augment_id") else None
             if since is not None and time.monotonic() - since < READING_S:
                 label = "识别中…"
-            if r["verdict"] == "best" and r.get("sample_warning"):
+            if r["verdict"] == "best" and r.get("weak_best"):
+                label = "相对较好 · 建议刷新"
+                color = QColor(231, 195, 90)
+            elif r["verdict"] == "best" and r.get("sample_warning"):
                 label = "相对较好 · 仅供参考"
             if r.get("basis") == "excluded":  # 尊我为王这类：写明原因，免得以为是助手没数据
                 label = NODATA_NOTE

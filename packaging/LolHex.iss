@@ -92,7 +92,7 @@ Filename: "{cmd}"; Parameters: "/d /c exit /b 0"; Flags: runhidden; RunOnceId: "
 [Code]
 const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
-  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{1107079E-6C48-46FD-938D-04B1C3EA9A72}_is1';
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8B6E4A1D-2F93-4C7E-9A51-7D0F6E3B9C42}_is1';
   { 增量更新脚本运行期间占着这两个互斥体（lolhex/patch.py 的 APPLY_MUTEX、APPLY_MUTEX_GLOBAL）。
     1.3.1：Global\ 的名字另一个会话里也看得到；CheckForMutexes 任一个在就算 }
   ApplyMutex = 'HexOPGGApplyUpdate,Global\HexOPGGApplyUpdate';

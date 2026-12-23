@@ -179,6 +179,12 @@ def hero_icons(path: Path = HERO_ICONS) -> dict[str, bytes]:
     return out
 
 
+def release_hero_icons() -> None:
+    """释放常驻内存的内置英雄头像原始 PNG 字典（IconBank 建好特征矩阵后即不再需要）。"""
+    global _hero_icons
+    _hero_icons = None
+
+
 def client_icons(path: Path = CLIENT_ICONS) -> dict[str, np.ndarray]:
     """内置的拳头客户端头像 {英雄 id: BGR 图}；文件没有或坏了就返回空（只用腾讯的）。"""
     import base64

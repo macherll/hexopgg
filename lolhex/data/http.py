@@ -25,6 +25,63 @@ class FetchError(RuntimeError):
     pass
 
 
+def make_session(accept: str = "application/json,*/*;q=0.8", **extra_headers: str) -> requests.Session:
+    """创建一个带默认 User-Agent 和 Accept 的独立 Session（供并发抓取线程复用连接）。"""
+    s = requests.Session()
+    headers = {"User-Agent": UA, "Accept": accept}
+    headers.update(extra_headers)
+    s.headers.update(headers)
+    return s
+
+
+def retry_after_seconds(resp: requests.Response, default: float, *, max_wait: float = 30.0) -> float:
+    """解析 HTTP 429 的 Retry-After 秒数并限制上限，解析失败回退 default。"""
+    raw = (resp.headers.get("Retry-After") or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return min(val, max_wait)
+        except ValueError:
+            pass
+    return default
+
+
+class ThreadSessionPool:
+    """按线程懒创建并托管 requests.Session，with 退出时统一关闭，避免连接泄漏。"""
+
+    def __init__(self, factory):
+        self._factory = factory
+        self._tls = threading.local()
+        self._lock = threading.Lock()
+        self._sessions: list[requests.Session] = []
+
+    def get(self) -> requests.Session:
+        s = getattr(self._tls, "session", None)
+        if s is None:
+            s = self._factory()
+            self._tls.session = s
+            with self._lock:
+                self._sessions.append(s)
+        return s
+
+    def close(self) -> None:
+        with self._lock:
+            sessions = list(self._sessions)
+            self._sessions.clear()
+        for s in sessions:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> "ThreadSessionPool":
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+
 def _throttle() -> None:
     global _last_request
     with _lock:

@@ -19,7 +19,7 @@ OFFICIAL_NOTE = ("说明：官方安装包在公开源码之外，多带一小�
 
 def notes(version: str, changelog: str) -> str:
     m = re.search(rf"(?ms)^## {re.escape(version)}\s*$(.*?)(?=^## |\Z)", changelog)
-    body = m.group(1).strip() if m else f"AramHex {version}"
+    body = m.group(1).strip() if m else f"HexOPGG {version}"
     # 软件里「有新版本」横条只显示前 200 字：发布说明只放关键几条，「完整更新内容：」以下留在 CHANGELOG.md
     body = body.split("完整更新内容：")[0].strip()
     # 横条不认换行（1.1.9 发版时几条挤成一段、「- 」也露出来）：去掉「- 」，几条用分号接成一句

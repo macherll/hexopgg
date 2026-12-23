@@ -14,12 +14,21 @@ if not exist ".venv\Scripts\python.exe" (
     )
 )
 
-echo [HexOPGG] 正在检查依赖...
-".venv\Scripts\python.exe" -m pip install -q -r requirements.txt
-if errorlevel 1 (
-    echo [HexOPGG] 依赖安装失败，请检查网络连接或 pip 源配置。
-    pause
-    exit /b 1
+set "REQ_STAMP=.venv\.requirements.stamp"
+set "NEED_INSTALL=1"
+if exist "%REQ_STAMP%" (
+    fc /b "requirements.txt" "%REQ_STAMP%" >nul 2>&1
+    if not errorlevel 1 set "NEED_INSTALL=0"
+)
+if "%NEED_INSTALL%"=="1" (
+    echo [HexOPGG] 正在安装或更新依赖...
+    ".venv\Scripts\python.exe" -m pip install -q -r requirements.txt
+    if errorlevel 1 (
+        echo [HexOPGG] 依赖安装失败，请检查网络连接或 pip 源配置。
+        pause
+        exit /b 1
+    )
+    copy /y "requirements.txt" "%REQ_STAMP%" >nul
 )
 
 if not exist "lolhex\data\opgg_bundled\opgg_data.json.gz" if not exist "lolhex\data\opgg_bundled\opgg_data.json" (

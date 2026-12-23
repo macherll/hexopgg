@@ -3,7 +3,7 @@ name: Update OP.GG Bundled Data
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 18 * * 0"  # 每周日 UTC 18:00（北京时间周一凌晨 02:00）自动更新一次内置数据
+    - cron: "0 18 * * *"  # 每天 UTC 18:00（北京时间凌晨 02:00）检查新版本或按间隔刷新内置数据
 
 permissions:
   contents: write
@@ -19,7 +19,15 @@ jobs:
       - name: Install requests
         run: pip install requests
       - name: Fetch latest OP.GG ARAM Mayhem dataset
-        run: python scripts/update_opgg.py --workers 12
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            python scripts/update_opgg.py --workers 12 --if-needed --min-age-hours 72 --require-extras
+          else
+            python scripts/update_opgg.py --workers 12 --require-extras
+          fi
+      - name: Validate bundled OP.GG dataset & extras
+        run: |
+          python -c "from lolhex.data.opgg import BUNDLED_OPGG_DIR, load_dataset; d = load_dataset(BUNDLED_OPGG_DIR); ex = d.get('extras') or {}; assert len(d['heroes']) >= 150 and len(ex.get('hero_items') or {}) >= 100, 'incomplete dataset'; print('Validated:', d['patch'], len(d['heroes']), 'heroes,', len(ex['hero_items']), 'extras')"
       - name: Commit updated opgg_bundled dataset if changed
         run: |
           git config user.name "github-actions[bot]"

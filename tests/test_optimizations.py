@@ -200,6 +200,7 @@ def test_compact_gzip_roundtrip_and_meta_fast_selection(tmp_path, monkeypatch):
 
 
 def test_prebuilt_remote_sync_and_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     old_ds = _sample_dataset(patch_ver="16.23", fetched_ts=1790000000)
     new_ds = _sample_dataset(patch_ver="16.25", fetched_ts=1790005000)
     server_dir = tmp_path / "server"
@@ -374,6 +375,160 @@ def test_rebrand_consistency():
     assert patch.TRANSACTION_LOCK == ".hexopgg-install.lock"
     assert patch.APPLY_MUTEX == "HexOPGGApplyUpdate"
     assert cloud.headers()["User-Agent"].startswith("hexopgg/")
+    iss_path = Path(__file__).resolve().parents[1] / "packaging" / "LolHex.iss"
+    iss_text = iss_path.read_text(encoding="utf-8")
+    assert "8B6E4A1D-2F93-4C7E-9A51-7D0F6E3B9C42" in iss_text
+    assert "1107079E-6C48-46FD-938D-04B1C3EA9A72" not in iss_text
+    assert patch.UNINSTALL_KEY in iss_text
+
+
+def test_opgg_score_distinguishes_high_perf_without_clipping():
+    # perf >= 110 不应被截断到同一上限，同时跨梯队严格单调
+    assert opgg.opgg_score(0, 150.0, 4.0) > opgg.opgg_score(0, 120.0, 4.0) > opgg.opgg_score(0, 110.0, 4.0)
+    assert opgg.opgg_score(1, 90.0, 12.0) > opgg.opgg_score(1, 90.0, 7.0)
+    assert opgg.opgg_score(0, 0.0, 0.0) > opgg.opgg_score(1, 300.0, 100.0)
+
+
+def test_compact_dataset_prunes_unreferenced_extra_items():
+    ds = _sample_dataset()
+    ds["extras"]["items"] = {
+        "3031": {"id": "3031", "name": "无尽之刃", "icon": "https://cdn.example/3031.png"},
+        "999999": {"id": "999999", "name": "未引用装备", "icon": "https://cdn.example/999999.png"},
+    }
+    compacted = opgg.compact_dataset(ds)
+    assert "3031" in compacted["extras"]["items"]
+    assert "999999" not in compacted["extras"]["items"]
+
+
+def test_force_sync_respects_up_to_date_prebuilt_unless_direct(tmp_path, monkeypatch):
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    ds = _sample_dataset(patch_ver="16.25", fetched_ts=1790005000)
+    server_dir = tmp_path / "server"
+    opgg.save_dataset(server_dir, ds)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            p = server_dir / self.path.lstrip("/")
+            if not p.is_file():
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = p.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        bundled = tmp_path / "bundled"
+        opgg.save_dataset(bundled, ds)
+        store = opgg.OpggStore(tmp_path / "app", bundled=bundled, check_updates=True, prebuilt_base=base)
+        called = []
+        monkeypatch.setattr(
+            opgg,
+            "fetch_full_dataset",
+            lambda **kw: called.append(kw) or _sample_dataset(patch_ver="16.26", fetched_ts=1790009000),
+        )
+        # 预构建已最新时，普通 force=True（如「检查更新」/「同步」按钮）不应再直爬 600 页
+        assert store.sync_data(force=True, manual=True) is False
+        assert store.last_sync_status == "up_to_date"
+        assert called == []
+
+        # 显式 direct=True 才绕过预构建直连抓取
+        assert store.sync_data(force=True, manual=True, direct=True) is True
+        assert len(called) == 1
+        assert store.status()["dataset_patch"] == "16.26"
+    finally:
+        httpd.shutdown()
+
+
+def test_opgg_hero_skips_bundled_official_when_opgg_build_present(tmp_path, monkeypatch):
+    bundled = tmp_path / "bundled"
+    opgg.save_dataset(bundled, _sample_dataset())
+    store = opgg.OpggStore(tmp_path / "app", bundled=bundled, check_updates=False)
+    monkeypatch.setattr(store, "official_hero", lambda *a, **k: pytest.fail("OP.GG 已有出装时不应加载 hero_bundled.json"))
+    h = store.hero("157", allow_network=False)
+    assert h is not None and h["builds"]["core"]
+
+
+def test_weak_all_slots_marks_weak_best_for_overlay(tmp_path):
+    ds = _sample_dataset()
+    ds["hero_augments"]["157"] = {
+        "301": {"tier": 3, "perf": 72.0, "pop": 2.0, "order": 1, "named": True, "rarity": "prismatic"},
+        "305": {"tier": 4, "perf": 61.0, "pop": 1.2, "order": 2, "named": True, "rarity": "gold"},
+        "302": {"tier": 5, "perf": 52.0, "pop": 0.5, "order": 3, "named": True, "rarity": "gold"},
+    }
+    bundled = tmp_path / "bundled"
+    opgg.save_dataset(bundled, ds)
+    store = opgg.OpggStore(tmp_path / "app", bundled=bundled, check_updates=False)
+    ev = recommend.evaluate(store, "157", ["301", "305", "302"])
+    assert ev["slots"][0]["verdict"] == "best"
+    assert ev["slots"][0].get("weak_best") is True
+    assert "可考虑刷新" in ev["advice"]
+
+    from PySide6.QtWidgets import QApplication
+    from lolhex.ui.overlay import BadgeLayer
+
+    QApplication.instance() or QApplication([])
+    layer = BadgeLayer()
+    snap = {
+        "evaluation": ev,
+        "offer": {"boxes": [(100, 300, 300, 340), (400, 300, 600, 340), (700, 300, 900, 340)]},
+        "settings": {"show_winrate": True, "badge_position": "top"},
+    }
+    items = layer._badge_layout(snap)
+    assert items and items[0][1] == "相对较好 · 建议刷新"
+
+
+def test_portraits_release_hero_icons_frees_cache():
+    from lolhex.vision import portraits
+
+    data = portraits.hero_icons()
+    assert len(data) >= 170
+    assert portraits._hero_icons is not None
+    portraits.release_hero_icons()
+    assert portraits._hero_icons is None
+
+
+def test_fetch_full_dataset_preserves_fallback_extras_and_enforces_require_extras(monkeypatch):
+    ds = _sample_dataset()
+    monkeypatch.setattr(opgg, "_fetch_html", lambda session, url, **kw: "<html></html>")
+    monkeypatch.setattr(opgg, "parse_modes_page", lambda html: {
+        "patch": "16.24",
+        "heroes": ds["heroes"],
+        "global_augments": ds["global_augments"],
+        "augment_meta": ds["augments"],
+    })
+    monkeypatch.setattr(opgg, "parse_hero_augments_page", lambda html: (ds["hero_augments"]["157"], {}))
+    monkeypatch.setattr(opgg, "parse_hero_build_page", lambda html: ds["hero_builds"]["157"])
+    monkeypatch.setattr(extras, "fetch_extras", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("hhaef down")))
+
+    prev_extras = {"source": "aramgg+hhaef", "hero_items": {"157": [{"item": "3031", "win": 0.55}]}}
+    out = opgg.fetch_full_dataset(include_builds=True, include_extras=True, fallback_extras=prev_extras, max_workers=2)
+    assert out["extras"] == prev_extras
+
+    with pytest.raises(http.FetchError, match="补充数据"):
+        opgg.fetch_full_dataset(include_builds=True, include_extras=True, require_extras=True, max_workers=2)
+
+
+def test_update_opgg_script_if_needed_skips_when_fresh(tmp_path, monkeypatch):
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "update_opgg.py"
+    spec = importlib.util.spec_from_file_location("update_opgg_mod", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    opgg.save_dataset(tmp_path, _sample_dataset(patch_ver="16.24", fetched_ts=int(time.time())))
+    monkeypatch.setattr(mod, "_remote_patch", lambda timeout=15.0: "16.24")
+    monkeypatch.setattr(mod, "fetch_full_dataset", lambda **kw: pytest.fail("未过期且同版本时不应触发全量抓取"))
+    assert mod.main(["--out", str(tmp_path), "--if-needed", "--min-age-hours", "72"]) == 0
 
 
 def test_logupload_prefers_hexopgg_log(tmp_path):

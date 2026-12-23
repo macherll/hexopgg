@@ -1081,7 +1081,7 @@ def check_path_length(root: Path, rels: list[str]) -> None:
     deepest = max((len(rel) for rel in rels), default=0)
     if len(str(root)) + _STAGE_EXTRA + deepest > MAX_PATH_LEN:
         raise PathTooLong(f"软件所在的文件夹路径太长（{len(str(root))} 个字符），自动更新放不下新文件。"
-                          "请把软件重新安装（或把便携版解压）到短一点的文件夹，比如 D:\\AramHex。")
+                          "请把软件重新安装（或把便携版解压）到短一点的文件夹，比如 D:\\HexOPGG。")
 
 
 def _check_writable(root: Path) -> None:

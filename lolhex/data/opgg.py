@@ -269,25 +269,14 @@ def parse_hero_build_page(html: str) -> dict:
 
 
 def _make_session() -> requests.Session:
-    s = requests.Session()
-    s.headers.update({
-        "User-Agent": http.UA,
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-    })
-    return s
+    return http.make_session(
+        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        **{"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},
+    )
 
 
 def _retry_after_seconds(resp: requests.Response, default: float) -> float:
-    raw = (resp.headers.get("Retry-After") or "").strip()
-    if raw:
-        try:
-            val = float(raw)
-            if val > 0:
-                return min(val, 30.0)
-        except ValueError:
-            pass
-    return default
+    return http.retry_after_seconds(resp, default)
 
 
 def _fetch_html(session: requests.Session, url: str, *, timeout: float = 20, retries: int = 2) -> str:
@@ -314,6 +303,8 @@ def fetch_full_dataset(
     *,
     include_builds: bool = True,
     include_extras: bool = True,
+    require_extras: bool = False,
+    fallback_extras: dict | None = None,
     max_workers: int = 10,
     timeout: float = 20,
     progress=None,
@@ -344,47 +335,35 @@ def fetch_full_dataset(
         if progress:
             progress(min(cur, total_tasks), total_tasks)
 
-    tls = threading.local()
-    created_sessions: list[requests.Session] = []
-
-    def thread_session() -> requests.Session:
-        s = getattr(tls, "session", None)
-        if s is None:
-            s = _make_session()
-            tls.session = s
-            with lock:
-                created_sessions.append(s)
-        return s
-
-    def fetch_hero(hid: str, key: str) -> None:
-        if cancel and cancel():
-            return
-        local_session = thread_session()
-        try:
-            aug_html = _fetch_html(local_session, OPGG_AUGMENTS_URL.format(key=key), timeout=timeout)
-            augs, meta = parse_hero_augments_page(aug_html)
-            with lock:
-                if augs:
-                    hero_augments[hid] = augs
-                for aid, m in meta.items():
-                    if aid not in augment_meta or (not augment_meta[aid].get("desc") and m.get("desc")):
-                        augment_meta[aid] = m
-        finally:
-            step_done()
-        if include_builds and not (cancel and cancel()):
+    failed: list[str] = []
+    with http.ThreadSessionPool(_make_session) as sessions:
+        def fetch_hero(hid: str, key: str) -> None:
+            if cancel and cancel():
+                return
+            local_session = sessions.get()
             try:
-                bld_html = _fetch_html(local_session, OPGG_BUILD_URL.format(key=key), timeout=timeout)
-                bld = parse_hero_build_page(bld_html)
-                if bld:
-                    with lock:
-                        hero_builds[hid] = bld
-            except Exception as e:
-                log.debug("OP.GG 出装抓取跳过 %s (%s): %s", key, hid, e)
+                aug_html = _fetch_html(local_session, OPGG_AUGMENTS_URL.format(key=key), timeout=timeout)
+                augs, meta = parse_hero_augments_page(aug_html)
+                with lock:
+                    if augs:
+                        hero_augments[hid] = augs
+                    for aid, m in meta.items():
+                        if aid not in augment_meta or (not augment_meta[aid].get("desc") and m.get("desc")):
+                            augment_meta[aid] = m
             finally:
                 step_done()
+            if include_builds and not (cancel and cancel()):
+                try:
+                    bld_html = _fetch_html(local_session, OPGG_BUILD_URL.format(key=key), timeout=timeout)
+                    bld = parse_hero_build_page(bld_html)
+                    if bld:
+                        with lock:
+                            hero_builds[hid] = bld
+                except Exception as e:
+                    log.debug("OP.GG 出装抓取跳过 %s (%s): %s", key, hid, e)
+                finally:
+                    step_done()
 
-    failed: list[str] = []
-    try:
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futures = {pool.submit(fetch_hero, hid, h["key"]): hid for hid, h in heroes.items() if h.get("key")}
             for fut in as_completed(futures):
@@ -393,12 +372,6 @@ def fetch_full_dataset(
                     fut.result()
                 except Exception as e:
                     failed.append(f"{hid}:{e}")
-    finally:
-        for s in created_sessions:
-            try:
-                s.close()
-            except Exception:
-                pass
 
     if len(hero_augments) < max(1, int(len(heroes) * 0.8)):
         raise http.FetchError(f"OP.GG 抓取成功英雄过少（{len(hero_augments)}/{len(heroes)}），已放弃覆盖：{'; '.join(failed[:3])}")
@@ -414,15 +387,28 @@ def fetch_full_dataset(
                 if progress:
                     progress(opgg_tasks + d, opgg_tasks + t)
 
-            extras_data = extras.fetch_extras(
+            fetched_extras = extras.fetch_extras(
                 list(heroes.keys()),
                 max_workers=max_workers,
                 timeout=min(timeout, 15),
                 progress=on_extra_progress,
                 cancel=cancel,
             )
+            min_extra_heroes = max(1, int(len(heroes) * 0.5))
+            if len(fetched_extras.get("hero_items") or {}) >= min_extra_heroes:
+                extras_data = fetched_extras
+            else:
+                raise http.FetchError(
+                    f"补充数据英雄覆盖过少（{len(fetched_extras.get('hero_items') or {})}/{len(heroes)}）"
+                )
         except Exception as e:
-            log.warning("补充数据（aramgg/hhaef）抓取跳过，仅保留 OP.GG 主数据：%s", e)
+            if require_extras:
+                raise http.FetchError(f"补充数据（aramgg/hhaef）抓取失败：{e}") from e
+            if isinstance(fallback_extras, dict) and fallback_extras.get("hero_items"):
+                log.warning("补充数据（aramgg/hhaef）抓取失败，保留上一份已有补充数据：%s", e)
+                extras_data = fallback_extras
+            else:
+                log.warning("补充数据（aramgg/hhaef）抓取跳过，仅保留 OP.GG 主数据：%s", e)
 
     out = {
         "schema_version": SCHEMA_VERSION,
@@ -531,7 +517,29 @@ def compact_dataset(data: dict) -> dict:
         "hero_builds": data.get("hero_builds") or {},
     }
     if data.get("extras"):
-        out["extras"] = data["extras"]
+        ex = dict(data["extras"])
+        ex_items = ex.get("items")
+        if isinstance(ex_items, dict) and ex_items:
+            used_items: set[str] = set()
+            for b in (data.get("hero_builds") or {}).values():
+                if not isinstance(b, dict):
+                    continue
+                for row in b.get("core") or ():
+                    used_items.update(str(x) for x in row)
+                for row in b.get("start") or ():
+                    used_items.update(str(x) for x in row)
+                used_items.update(str(x) for x in (b.get("boots") or ()))
+            for rows in (ex.get("hero_items") or {}).values():
+                for row in rows or ():
+                    if isinstance(row, dict) and row.get("item") is not None:
+                        used_items.add(str(row["item"]))
+            for rows in (ex.get("hero_guides") or {}).values():
+                for g in rows or ():
+                    if isinstance(g, dict):
+                        used_items.update(str(x) for x in (g.get("items") or ()))
+            if used_items:
+                ex["items"] = {str(k): v for k, v in ex_items.items() if str(k) in used_items}
+        out["extras"] = ex
     return out
 
 
@@ -672,6 +680,7 @@ def fetch_prebuilt_dataset(
     *,
     local_key: tuple | None = None,
     timeout: float = 15,
+    retries: int = 2,
     progress=None,
     cancel=None,
 ) -> tuple[dict | None, str]:
@@ -683,13 +692,22 @@ def fetch_prebuilt_dataset(
     meta_url = f"{base}/{OPGG_META_FILE}"
     with _make_session() as session:
         session.headers["Accept"] = "application/json,*/*;q=0.8"
-        try:
-            mr = session.get(meta_url, timeout=min(timeout, 10))
-            if mr.status_code != 200:
-                raise http.FetchError(f"预构建元信息 HTTP {mr.status_code}")
-            meta = mr.json()
-        except (requests.RequestException, ValueError) as e:
-            raise http.FetchError(f"预构建元信息读取失败：{e}") from e
+        meta = None
+        last_err: Exception | None = None
+        for attempt in range(max(1, retries + 1)):
+            try:
+                mr = session.get(meta_url, timeout=min(timeout, 10))
+                if mr.status_code != 200:
+                    raise http.FetchError(f"预构建元信息 HTTP {mr.status_code}")
+                meta = mr.json()
+                break
+            except (requests.RequestException, ValueError) as e:
+                last_err = e
+                if isinstance(e, http.FetchError) or attempt >= retries:
+                    break
+                time.sleep(0.3 * (attempt + 1))
+        if meta is None:
+            raise http.FetchError(f"预构建元信息读取失败：{last_err}") from last_err
 
         if not isinstance(meta, dict) or meta.get("source") != "opgg":
             raise http.FetchError("预构建元信息格式不对")
@@ -704,28 +722,36 @@ def fetch_prebuilt_dataset(
         data_url = f"{base}/{data_file}"
         expected_sha = str(meta.get("sha256") or "").lower()
         total = int(meta.get("size") or 0)
-        done = 0
-        chunks: list[bytes] = []
-        try:
-            with session.get(data_url, timeout=timeout, stream=True) as dr:
-                if dr.status_code != 200:
-                    raise http.FetchError(f"预构建数据包 HTTP {dr.status_code}")
-                total = int(dr.headers.get("Content-Length") or total or 0)
-                if progress:
-                    progress(0, max(1, total))
-                for chunk in dr.iter_content(64 * 1024):
-                    if cancel and cancel():
-                        return None, "cancelled"
-                    if not chunk:
-                        continue
-                    chunks.append(chunk)
-                    done += len(chunk)
+        blob: bytes | None = None
+        last_err = None
+        for attempt in range(max(1, retries + 1)):
+            done = 0
+            chunks: list[bytes] = []
+            try:
+                with session.get(data_url, timeout=timeout, stream=True) as dr:
+                    if dr.status_code != 200:
+                        raise http.FetchError(f"预构建数据包 HTTP {dr.status_code}")
+                    total = int(dr.headers.get("Content-Length") or total or 0)
                     if progress:
-                        progress(done, max(done, total, 1))
-        except requests.RequestException as e:
-            raise http.FetchError(f"预构建数据包下载失败：{e}") from e
-
-    blob = b"".join(chunks)
+                        progress(0, max(1, total))
+                    for chunk in dr.iter_content(64 * 1024):
+                        if cancel and cancel():
+                            return None, "cancelled"
+                        if not chunk:
+                            continue
+                        chunks.append(chunk)
+                        done += len(chunk)
+                        if progress:
+                            progress(done, max(done, total, 1))
+                blob = b"".join(chunks)
+                break
+            except requests.RequestException as e:
+                last_err = e
+                if attempt >= retries:
+                    break
+                time.sleep(0.4 * (attempt + 1))
+        if blob is None:
+            raise http.FetchError(f"预构建数据包下载失败：{last_err}") from last_err
     if expected_sha and hashlib.sha256(blob).hexdigest().lower() != expected_sha:
         raise http.FetchError("预构建数据包 SHA-256 校验失败")
     try:
@@ -740,15 +766,16 @@ def fetch_prebuilt_dataset(
 def opgg_score(tier: int | None, perf: float | None, pop: float | None) -> float:
     """将 OP.GG 的 tier (0=OP..5=T5)、performance、popular 换算为单调综合分（10~99）。
 
-    保证高梯队永远高于低梯队（tier 0 > 1 > 2 > 3 > 4 > 5），同梯队内结合表现分与选取率排序。
+    保证高梯队永远高于低梯队（tier 0 > 1 > 2 > 3 > 4 > 5），同梯队内对 perf 和 pop 做平滑单调压缩，
+    避免高分海克斯（perf >= 110）被硬截断而失去排序区分度。
     """
     t = 5 if tier is None else max(0, min(5, int(tier)))
     base = (5 - t) * 15.0 + 10.0  # 0->85, 1->70, 2->55, 3->40, 4->25, 5->10
-    p_val = float(perf) if isinstance(perf, (int, float)) else 75.0
-    pop_val = float(pop) if isinstance(pop, (int, float)) else 0.0
-    perf_bonus = max(0.0, min(9.0, (p_val - 50.0) / 60.0 * 9.0))
-    pop_bonus = max(0.0, min(4.9, pop_val * 0.8))
-    return round(base + perf_bonus + pop_bonus, 2)
+    p_val = max(0.0, float(perf)) if isinstance(perf, (int, float)) else 75.0
+    pop_val = max(0.0, float(pop)) if isinstance(pop, (int, float)) else 0.0
+    perf_bonus = 9.0 * p_val / (p_val + 60.0)
+    pop_bonus = 4.9 * pop_val / (pop_val + 4.0)
+    return round(base + perf_bonus + pop_bonus, 3)
 
 
 class OpggStore(DataStore):
@@ -939,9 +966,10 @@ class OpggStore(DataStore):
 
     def hero(self, hero_id: str, allow_network: bool = True) -> dict | None:
         hid = str(hero_id)
-        base = dict(self.official_hero(hid, allow_network=False) or {})
         opgg = self.opgg_data or {}
         bld = (opgg.get("hero_builds") or {}).get(hid) or {}
+        # 仅在 OP.GG 缺少该英雄出装数据时才懒加载内置腾讯单英雄兜底表（hero_bundled.json ~830KB）
+        base = {} if bld else dict(self.official_hero(hid, allow_network=False) or {})
         if bld:
             builds = dict(base.get("builds") or {})
             if bld.get("core"):
@@ -1030,8 +1058,8 @@ class OpggStore(DataStore):
             log.debug("检查 OP.GG 版本失败：%s", e)
             return None
 
-    def sync_data(self, force: bool = False, manual: bool = False) -> bool:
-        """同步 OP.GG（及补充多流派）全英雄数据：优先拉取预构建压缩包，必要时回退直连抓取。"""
+    def sync_data(self, force: bool = False, manual: bool = False, direct: bool = False) -> bool:
+        """同步 OP.GG（及补充多流派）全英雄数据：优先拉取预构建压缩包，仅在不可用或显式 direct=True 时直连抓取。"""
         if self.hold():
             self.last_sync_status = "held"
             return False
@@ -1056,7 +1084,7 @@ class OpggStore(DataStore):
             self.sync_error = None
 
             # 1) 优先尝试轻量预构建压缩包（1~2 次请求，~300KB，避免每台客户端直爬 600 个网页）
-            if self.prebuilt_base:
+            if self.prebuilt_base and not direct:
                 try:
                     self.sync_progress = {"done": 0, "total": 1, "unit": "bytes"}
                     pre_data, pre_state = fetch_prebuilt_dataset(
@@ -1070,7 +1098,7 @@ class OpggStore(DataStore):
                         return False
                     if pre_data is not None:
                         data = pre_data
-                    elif pre_state == "up_to_date" and not force:
+                    elif pre_state == "up_to_date":
                         self._last_sync = time.time()
                         self._last_fail = 0.0
                         self.last_sync_status = "up_to_date"
@@ -1080,9 +1108,9 @@ class OpggStore(DataStore):
                 finally:
                     self.sync_progress = None
 
-            # 2) 预构建未命中或用户强制直连刷新时，走 OP.GG 实时抓取兜底
+            # 2) 预构建未命中、不可达或用户显式直连刷新时，走 OP.GG 实时抓取兜底
             if data is None:
-                if not force and not self._stale_opgg():
+                if not force and not direct and not self._stale_opgg():
                     remote_patch = self.check_remote_patch()
                     local_patch = (self.opgg_data or {}).get("patch")
                     if not remote_patch or remote_patch == local_patch:
@@ -1095,6 +1123,7 @@ class OpggStore(DataStore):
                     data = fetch_full_dataset(
                         include_builds=True,
                         include_extras=True,
+                        fallback_extras=(self.opgg_data or {}).get("extras"),
                         progress=lambda d, t: setattr(self, "sync_progress", {"done": d, "total": t, "unit": "count"}),
                         cancel=self.hold,
                     )

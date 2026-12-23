@@ -344,9 +344,17 @@ def _evaluate_opgg(store, hero_id: str | None, slots: list[str | None]) -> dict:
             else:
                 r["verdict"] = "reroll"
 
+    all_weak = bool(
+        best is not None
+        and len(scored) == len(slots)
+        and all((r.get("opgg_tier") if r.get("opgg_tier") is not None else 5) >= 3 for r in scored)
+    )
+    if all_weak and best is not None:
+        best["weak_best"] = True
+
     if best is None:
         advice = "OP.GG 暂无这几张卡的数据，请自行判断"
-    elif len(scored) == len(slots) and all((r.get("opgg_tier") if r.get("opgg_tier") is not None else 5) >= 3 for r in scored):
+    elif all_weak:
         advice = f"{_cards(slots)}均非高梯队（T3 及以下），可考虑刷新；非要选就拿「{best.get('name')}」"
     else:
         t_str = best.get("tier") or ""
