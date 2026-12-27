@@ -3,9 +3,9 @@
   "source": "opgg",
   "file": "opgg_data.json.gz",
   "patch": "16.24",
-  "fetched_at": "2026-12-24T06:43:29+08:00",
-  "fetched_ts": 1798065809,
+  "fetched_at": "2026-12-28T06:00:02+08:00",
+  "fetched_ts": 1798408802,
   "heroes": 173,
-  "sha256": "3e8ee132b3222d05cf3fb379725aa116b2f6f7ec6c3456de04b63bb7649ee175",
-  "size": 313274
+  "sha256": "455710f760ff497217a4cdf30a3432e9771ff7b11aba35f305b76b82b399bb9d",
+  "size": 314613
 }
